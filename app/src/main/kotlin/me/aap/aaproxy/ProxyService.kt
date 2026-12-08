@@ -176,6 +176,7 @@ class ProxyService : Service() {
         handler.removeCallbacks(stopSoon)
         unregisterReceiver(Overlay.receiver)
         Overlay.hide()
+        Overlay.hideHud()
         Overlay.broadcast(this, Intent(Overlay.ACTION_STOPPED))
         synchronized(open) { stop.countDown() }
         closeAll()

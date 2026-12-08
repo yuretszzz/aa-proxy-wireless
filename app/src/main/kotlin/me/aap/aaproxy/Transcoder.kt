@@ -117,9 +117,18 @@ internal class Transcoder(
     private lateinit var oes: Prog
     private lateinit var tex: Prog
     private val stM = FloatArray(16)
-    private val rect = FloatArray(4)
-    private var drawn: Overlay.Image? = null
-    private var uploaded: Bitmap? = null
+
+    /** One composited image: the navigation HUD's or another app's (Overlay.image), each with its own texture. */
+    private class Layer {
+        var id = 0
+        val rect = FloatArray(4)
+        var drawn: Overlay.Image? = null
+        var uploaded: Bitmap? = null
+    }
+
+    // Drawn in this order: the HUD below other apps' images (e.g. a notification over the hint)
+    private val hudLayer = Layer()
+    private val appLayer = Layer()
     private var lastTs = -1L
 
     // Last presentation time, ns
@@ -230,13 +239,17 @@ internal class Transcoder(
                     )
                 oes = prog("#extension GL_OES_EGL_image_external : require\n" + fs("samplerExternalOES"))
                 tex = prog(fs("sampler2D"))
-                val ids = IntArray(2)
-                GLES20.glGenTextures(2, ids, 0)
+                val ids = IntArray(3)
+                GLES20.glGenTextures(3, ids, 0)
                 GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, ids[0])
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[1])
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                hudLayer.id = ids[1]
+                appLayer.id = ids[2]
+                for (id in ids.drop(1)) {
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, id)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                }
                 GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, QUAD)
                 GLES20.glEnableVertexAttribArray(0)
                 GLES20.glViewport(0, 0, width, height)
@@ -363,35 +376,48 @@ internal class Transcoder(
     /** Any thread: re-encodes the latched frame with the current image, as the phone sends no frames for a static screen. */
     fun redraw() {
         // pts 1 µs after the last frame; Rust spaces input pts by 1 ms and treats the output as unmatched
-        handler.post { guard { if (lastTs >= 0 && Overlay.image !== drawn) draw(pres + 1000) } }
+        handler.post {
+            guard { if (lastTs >= 0 && (Overlay.image !== appLayer.drawn || Overlay.hud !== hudLayer.drawn)) draw(pres + 1000) }
+        }
     }
 
     private fun draw(ts: Long) {
         oes.draw(stM, FULL)
-        val img = Overlay.image
-        if (img !== drawn) {
-            drawn = img
-            img?.let {
-                val b = it.bitmap
-                if (b !== uploaded) GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0)
-                uploaded = b
-                val s = minOf(1f, vw.toFloat() / b.width, vh.toFloat() / b.height)
-                val bw = b.width * s
-                val bh = b.height * s
-                val l = vx + it.x * (vw - bw)
-                val t = vy + it.y * (vh - bh)
-                // Video y grows downward, NDC y upward
-                rect[0] = l / width * 2 - 1
-                rect[1] = 1 - (t + bh) / height * 2
-                rect[2] = (l + bw) / width * 2 - 1
-                rect[3] = 1 - t / height * 2
-                Overlay.drawn(it)
-            }
-        }
-        if (img != null) tex.draw(FLIP, rect)
+        layer(hudLayer, Overlay.hud)
+        layer(appLayer, Overlay.image)
         EGLExt.eglPresentationTimeANDROID(dpy, surf, ts)
         EGL14.eglSwapBuffers(dpy, surf)
         pres = ts
+    }
+
+    private fun layer(
+        layer: Layer,
+        img: Overlay.Image?,
+    ) {
+        if (img == null) {
+            layer.drawn = null
+            return
+        }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, layer.id)
+        if (img !== layer.drawn) {
+            layer.drawn = img
+            val b = img.bitmap
+            if (b !== layer.uploaded) GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0)
+            layer.uploaded = b
+            val s = minOf(1f, vw.toFloat() / b.width, vh.toFloat() / b.height)
+            val bw = b.width * s
+            val bh = b.height * s
+            val l = vx + img.x * (vw - bw)
+            val t = vy + img.y * (vh - bh)
+            // Video y grows downward, NDC y upward
+            val r = layer.rect
+            r[0] = l / width * 2 - 1
+            r[1] = 1 - (t + bh) / height * 2
+            r[2] = (l + bw) / width * 2 - 1
+            r[3] = 1 - t / height * 2
+            Overlay.drawn(img)
+        }
+        tex.draw(FLIP, layer.rect)
     }
 
     private fun feed(

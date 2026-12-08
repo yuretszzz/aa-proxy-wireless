@@ -129,7 +129,41 @@ object Overlay {
         shown = null
         main.removeCallbacks(timer)
         tc?.redraw()
-        Native.overlay(false)
+        Native.overlay(hud != null)
+    }
+
+    /** The navigation HUD's own layer (NavHud), under other apps' images: neither replaces the other. */
+    @Volatile
+    internal var hud: Image? = null
+        private set
+
+    // Main thread: the HUD image whose countdown runs
+    private var hudShown: Image? = null
+    private val hudTimer = Runnable(::hideHud)
+
+    /** Main thread: like [show], on the HUD's layer. */
+    internal fun showHud(
+        b: Bitmap,
+        x: Float,
+        y: Float,
+        timeout: Long,
+    ): Image {
+        val img = Image(b, x, y, timeout.coerceIn(100L, 60_000L))
+        hud = img
+        main.removeCallbacks(hudTimer)
+        main.postDelayed(hudTimer, DRAW_WAIT_MS)
+        tc?.redraw()
+        Native.overlay(true)
+        return img
+    }
+
+    /** Main thread. */
+    fun hideHud() {
+        hud = null
+        hudShown = null
+        main.removeCallbacks(hudTimer)
+        tc?.redraw()
+        Native.overlay(image != null)
     }
 
     /** Overlay thread: [img] has been composited into a frame, so its countdown starts. */
@@ -139,6 +173,11 @@ object Overlay {
                 shown = img
                 main.removeCallbacks(timer)
                 main.postDelayed(timer, img.timeout)
+            }
+            if (img === hud && img !== hudShown) {
+                hudShown = img
+                main.removeCallbacks(hudTimer)
+                main.postDelayed(hudTimer, img.timeout)
             }
         }
     }

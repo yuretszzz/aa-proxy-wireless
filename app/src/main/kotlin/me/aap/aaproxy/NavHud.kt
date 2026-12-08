@@ -122,9 +122,9 @@ object NavHud {
             if (!prefs.navHudKeep) return hide()
             // Every switch of the overlay makes Android Auto flash its navigation full screen, so between maneuvers
             // the transcoder keeps running with a blank image until the route ends
-            if (key != BLANK || Overlay.image !== shown || shown == null) {
+            if (key != BLANK || Overlay.hud !== shown || shown == null) {
                 key = BLANK
-                shown = Overlay.show(blank, 0f, 0f, TIMEOUT_MS)
+                shown = Overlay.showHud(blank, 0f, 0f, TIMEOUT_MS)
             }
             main.postDelayed(keepAlive, KEEP_ALIVE_MS)
             return
@@ -133,7 +133,7 @@ object NavHud {
         val eta = if (prefs.navHudEta) eta(app, s) else ""
         val k = "${s.maneuver}|${s.exit}|${s.value}|${s.unit}|${s.meters}|${if (street) s.road else ""}|$eta|${s.then}|${s.thenExit}|${s.lanes.contentToString()}|${s.image.size}|${prefs.navHudBar}|${prefs.navHudGreen}|${s.night}"
         // Unchanged picture: keep it (its countdown restarts only on a change)
-        if (k == key && Overlay.image === shown && shown != null) {
+        if (k == key && Overlay.hud === shown && shown != null) {
             main.postDelayed(keepAlive, KEEP_ALIVE_MS)
             return
         }
@@ -146,7 +146,7 @@ object NavHud {
         fonts(app)
         val b = render(app, s, street, eta, prefs.navHudBar) ?: return hide()
         key = k
-        shown = Overlay.show(b, 0f, 0f, TIMEOUT_MS)
+        shown = Overlay.showHud(b, 0f, 0f, TIMEOUT_MS)
         // An unchanged hint (e.g. standing at a light) must outlive the overlay's timeout too
         main.postDelayed(keepAlive, KEEP_ALIVE_MS)
     }
@@ -154,8 +154,8 @@ object NavHud {
     private fun hide() {
         main.removeCallbacks(keepAlive)
         key = null
-        // Only ours: another app may be showing its own image
-        if (shown != null && Overlay.image === shown) Overlay.hide()
+        // Only ours: the layer may hold nothing else, but a stale image must not hide a newer one
+        if (shown != null && Overlay.hud === shown) Overlay.hideHud()
         shown = null
     }
 
