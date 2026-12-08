@@ -42,7 +42,8 @@ class Prefs(
     var videoInMotion by flag()
     var developerMode by flag(true)
 
-    // Navigation hints over the car's video (NavHud): the channel, whether shown now, and when
+    // Navigation hints over the car's video (NavHud): the channel (settings), whether shown now (the notification's
+    // Show/Hide hints; set on when the feature is turned on), and how
     var navHud by flag()
     var navHudShow by flag()
     var navHudStreet by flag()

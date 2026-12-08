@@ -226,12 +226,11 @@ class MainActivity : ComponentActivity() {
                     var hud by remember { mutableStateOf(prefs.navHud) }
                     Toggle(stringResource(R.string.hud), stringResource(R.string.hud_desc), prefs::navHud) {
                         hud = prefs.navHud
+                        // One switch: turning the feature on also shows the hints; hiding them on the road is the notification's
+                        if (hud) prefs.navHudShow = true
                         NavHud.refresh()
                     }
                     if (hud) {
-                        Toggle(stringResource(R.string.hud_show), stringResource(R.string.hud_show_desc), prefs::navHudShow) {
-                            NavHud.refresh()
-                        }
                         var dist by remember { mutableStateOf(prefs.navHudDistance.toString()) }
                         OutlinedTextField(
                             dist,

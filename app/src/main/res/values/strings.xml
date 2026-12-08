@@ -46,9 +46,7 @@
 	<string name="test_stop">Stop</string>
 
 	<string name="hud">Navigation hints over video</string>
-	<string name="hud_desc">Shows the next turn and its distance in the top left corner of the car screen, e.g. over a full-screen video. The proxy tells Android Auto the car has an instrument cluster, so navigation apps send turn-by-turn data to it. While a hint is shown, the phone re-encodes the video, which costs battery and adds some delay.</string>
-	<string name="hud_show">Show hints</string>
-	<string name="hud_show_desc">Also switchable from the proxy notification while driving.</string>
+	<string name="hud_desc">Shows the next turn and its distance in the top left corner of the car screen, e.g. over a full-screen video. The proxy tells Android Auto the car has an instrument cluster, so navigation apps send turn-by-turn data to it. While a hint is shown, the phone re-encodes the video, which costs battery and adds some delay. Takes effect the next time the proxy connects to the car; to hide or show the hints while driving, use the button in the proxy notification.</string>
 	<string name="hud_distance">Show within (meters)</string>
 	<string name="hud_distance_desc">Distance to the next maneuver at which the hint appears.</string>
 	<string name="hud_street">Street name</string>

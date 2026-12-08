@@ -355,7 +355,8 @@ object NavHud {
             minOf(
                 maxW,
                 maxOf(
-                    pad + icon + pad + big.measureText(dist) + pad,
+                    // +2: the distance is then never ellipsized by a float rounding when this row sets the width
+                    pad + icon + pad + big.measureText(dist) + pad + 2f,
                     lanes.size * laneH * 0.8f + 2 * pad,
                     roadLines.maxOfOrNull { roadP.measureText(it) + 2 * pad } ?: 0f,
                     if (eta.isEmpty()) 0f else etaP.measureText(eta) + 2 * pad,
@@ -431,7 +432,9 @@ object NavHud {
         drawTurn(c, s, RectF(x, cy - icon / 2, x + icon, cy + icon / 2))
         x += icon + pad
         val big = paint(hb * 0.58f, bold)
-        c.drawCentered(dist, x, cy, big)
+        // All text sits on one baseline, the distance's (centered): mixed sizes would otherwise end at different heights
+        val base = cy - (big.fontMetrics.ascent + big.fontMetrics.descent) / 2
+        c.drawText(dist, x, base, big)
         x += big.measureText(dist) + pad * 1.5f
         if (lanes.isNotEmpty()) {
             val laneH = hb * 0.78f
@@ -445,18 +448,20 @@ object NavHud {
         if (then.isNotEmpty()) {
             val chipP = paint(hb * 0.36f, medium)
             val cw = chipP.measureText(then) + 2 * pad
-            val chip = RectF(x, cy - hb * 0.32f, x + cw, cy + hb * 0.32f)
+            // The chip wraps its text, which is on the shared baseline
+            val fm = chipP.fontMetrics
+            val chip = RectF(x, base + fm.ascent - pad * 0.45f, x + cw, base + fm.descent + pad * 0.45f)
             c.drawRoundRect(chip, hb * 0.16f, hb * 0.16f, fill(chipColor))
-            c.drawCentered(then, x + pad, cy, chipP)
+            c.drawText(then, x + pad, base, chipP)
             x += cw + pad * 1.5f
         }
         val etaP = paint(hb * 0.36f, regular, secondary)
         val etaW = if (eta.isEmpty()) 0f else etaP.measureText(eta)
-        if (eta.isNotEmpty()) c.drawCentered(eta, viewW - pad - etaW, cy, etaP)
+        if (eta.isNotEmpty()) c.drawText(eta, viewW - pad - etaW, base, etaP)
         if (road.isNotEmpty()) {
             val roadP = paint(hb * 0.38f, medium)
             val room = viewW - pad - etaW - pad * 2 - x
-            if (room > hb) c.drawCentered(ellipsize(road, roadP, room), x, cy, roadP)
+            if (room > hb) c.drawText(ellipsize(road, roadP, room), x, base, roadP)
         }
         return bmp
     }
@@ -571,7 +576,7 @@ object NavHud {
         p: Paint,
         max: Float,
     ): String {
-        if (p.measureText(text) <= max) return text
+        if (p.measureText(text) <= max + 0.5f) return text
         var n = text.length
         while (n > 1 && p.measureText(text, 0, n) + p.measureText("…") > max) n--
         return text.substring(0, n) + "…"
