@@ -76,7 +76,7 @@ impl Jni {
     ) -> Option<T> {
         self.vm
             .with_top_local_frame(|env| {
-                let res = env.with_local_frame(4, |env| f(env, &self.class));
+                let res = env.with_local_frame(8, |env| f(env, &self.class));
                 if env.exception_check() {
                     env.exception_describe();
                     env.exception_clear();
@@ -137,6 +137,35 @@ impl Codec for Jni {
         self.call(jni_str!("stop"), |env, class| {
             env.call_static_method(class, jni_str!("stop"), jni_sig!("()V"), &[])
                 .map(drop)
+        });
+    }
+
+    fn nav(&mut self, s: &crate::nav::NavState) {
+        self.call(jni_str!("nav"), |env, class| {
+            let road = env.new_string(&s.road)?;
+            let value = env.new_string(&s.value)?;
+            let image = env.byte_array_from_slice(&s.image)?;
+            let eta = env.new_string(&s.eta)?;
+            let args = [
+                s.active.into(),
+                s.maneuver.into(),
+                s.exit.into(),
+                (&road).into(),
+                s.meters.into(),
+                s.seconds.into(),
+                (&value).into(),
+                s.unit.into(),
+                (&image).into(),
+                s.arrival_seconds.into(),
+                (&eta).into(),
+            ];
+            env.call_static_method(
+                class,
+                jni_str!("nav"),
+                jni_sig!("(ZIILjava/lang/String;IILjava/lang/String;I[BILjava/lang/String;)V"),
+                &args,
+            )
+            .map(drop)
         });
     }
 

@@ -1,0 +1,394 @@
+//! Navigation HUD: a navigation status channel the proxy declares to the phone on the car's behalf
+//! (the car has none), so Android Auto streams turn-by-turn data the app draws over the car's video.
+//! The channel is the proxy's own: nothing on it reaches the car.
+//! SPDX-License-Identifier: GPL-2.0-only
+
+use crate::frame::{Header, FIRST, LAST, MASK};
+use crate::protos::navigation_status::NavigationStatusEnum;
+use crate::protos::navigation_status_service::{ImageOptions, InstrumentClusterType};
+use crate::protos::ControlMessageType::*;
+use crate::protos::NavigationStatusMessageId::*;
+use crate::protos::*;
+use log::{info, warn};
+use protobuf::{Enum, Message};
+
+/// Square turn image the phone renders for the HUD.
+const IMAGE_SIDE: i32 = 256;
+const IMAGE_DEPTH: i32 = 32;
+const MIN_INTERVAL_MS: i32 = 500;
+const MAX_MSG: usize = 1 << 20;
+
+/// What the HUD shows; the app gets the whole state on every change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NavState {
+    /// Navigation is active (a route is being followed).
+    pub active: bool,
+    /// Next maneuver as `NavigationManeuver.NavigationType`; 0 if unknown.
+    pub maneuver: i32,
+    /// Roundabout exit number; 0 if none.
+    pub exit: i32,
+    pub road: String,
+    /// Distance to the maneuver in meters; -1 if unknown.
+    pub meters: i32,
+    /// Seconds to the maneuver; -1 if unknown.
+    pub seconds: i32,
+    /// Distance as the phone displays it, without the unit ("300", "1.2"); empty if unknown.
+    pub value: String,
+    /// Unit of `value` as `NavigationDistance.DistanceUnits`.
+    pub unit: i32,
+    /// Turn image (PNG) rendered by the phone; empty if none.
+    pub image: Vec<u8>,
+    /// Seconds to the destination; -1 if unknown (only the newer API sends it).
+    pub arrival_seconds: i32,
+    /// Arrival time as the phone formats it ("20:56"); empty if unknown.
+    pub eta: String,
+}
+
+/// Adds the HUD's navigation status service to `sdr` unless the car declares one; returns its channel.
+pub fn declare(sdr: &mut ServiceDiscoveryResponse) -> Option<u8> {
+    if sdr.services.iter().any(|s| s.navigation_status_service.is_some()) {
+        info!("nav: the car has its own navigation status service; HUD off");
+        return None;
+    }
+    let used: Vec<i32> = sdr.services.iter().map(|s| s.id()).collect();
+    let ch = (1..=u8::MAX).find(|c| !used.contains(&i32::from(*c)))?;
+    let mut s = Service::new();
+    s.set_id(ch.into());
+    let n = s.navigation_status_service.mut_or_insert_default();
+    n.set_minimum_interval_ms(MIN_INTERVAL_MS);
+    n.set_type(InstrumentClusterType::IMAGE);
+    let i: &mut ImageOptions = n.image_options.mut_or_insert_default();
+    i.set_width(IMAGE_SIDE);
+    i.set_height(IMAGE_SIDE);
+    i.set_colour_depth_bits(IMAGE_DEPTH);
+    sdr.services.push(s);
+    info!("nav: HUD navigation channel {ch} declared to the phone");
+    Some(ch)
+}
+
+/// Turn event (deprecated API) -> `NavigationType`.
+fn legacy_maneuver(e: &NavigationNextTurnEvent) -> i32 {
+    use navigation_maneuver::NavigationType as T;
+    use navigation_next_turn_event::NextTurnEnum as E;
+    use navigation_next_turn_event::TurnSide as S;
+    let left = e.turn_side() == S::LEFT;
+    let right = e.turn_side() == S::RIGHT;
+    let side = |l: T, r: T, none: T| if left { l } else if right { r } else { none };
+    let t = match e.event() {
+        E::UNKNOWN => T::UNKNOWN,
+        E::DEPART => T::DEPART,
+        E::NAME_CHANGE => T::NAME_CHANGE,
+        E::SLIGHT_TURN => side(T::TURN_SLIGHT_LEFT, T::TURN_SLIGHT_RIGHT, T::STRAIGHT),
+        E::TURN => side(T::TURN_NORMAL_LEFT, T::TURN_NORMAL_RIGHT, T::STRAIGHT),
+        E::SHARP_TURN => side(T::TURN_SHARP_LEFT, T::TURN_SHARP_RIGHT, T::STRAIGHT),
+        E::U_TURN => side(T::U_TURN_LEFT, T::U_TURN_RIGHT, T::U_TURN_LEFT),
+        E::ON_RAMP => side(T::ON_RAMP_NORMAL_LEFT, T::ON_RAMP_NORMAL_RIGHT, T::STRAIGHT),
+        E::OFF_RAMP => side(T::OFF_RAMP_NORMAL_LEFT, T::OFF_RAMP_NORMAL_RIGHT, T::STRAIGHT),
+        E::FORK => side(T::FORK_LEFT, T::FORK_RIGHT, T::STRAIGHT),
+        E::MERGE => side(T::MERGE_LEFT, T::MERGE_RIGHT, T::MERGE_SIDE_UNSPECIFIED),
+        E::ROUNDABOUT_ENTER => T::ROUNDABOUT_ENTER,
+        E::ROUNDABOUT_EXIT => T::ROUNDABOUT_EXIT,
+        // Right-hand traffic goes counterclockwise; left-hand (turn side RIGHT) clockwise.
+        E::ROUNDABOUT_ENTER_AND_EXIT => side(
+            T::ROUNDABOUT_ENTER_AND_EXIT_CCW,
+            T::ROUNDABOUT_ENTER_AND_EXIT_CW,
+            T::ROUNDABOUT_ENTER_AND_EXIT_CCW,
+        ),
+        E::STRAIGHT => T::STRAIGHT,
+        E::FERRY_BOAT => T::FERRY_BOAT,
+        E::FERRY_TRAIN => T::FERRY_TRAIN,
+        E::DESTINATION => side(T::DESTINATION_LEFT, T::DESTINATION_RIGHT, T::DESTINATION),
+    };
+    t.value()
+}
+
+/// Legacy distance units share values with `NavigationDistance.DistanceUnits`.
+fn legacy_value(e3: i32, unit: i32) -> String {
+    use navigation_distance::DistanceUnits as U;
+    let v = f64::from(e3) / 1000.0;
+    match U::from_i32(unit) {
+        Some(U::KILOMETERS_P1 | U::MILES_P1) => format!("{v:.1}"),
+        _ => format!("{v:.0}"),
+    }
+}
+
+/// The phone side of the HUD channel.
+#[derive(Default)]
+pub struct Nav {
+    ch: Option<u8>,
+    asm: Option<Vec<u8>>,
+    state: NavState,
+    changed: bool,
+}
+
+impl Nav {
+    pub fn channel(&self) -> Option<u8> {
+        self.ch
+    }
+
+    pub fn set_channel(&mut self, ch: Option<u8>) {
+        self.ch = ch;
+    }
+
+    /// The state to hand to the app, once per change.
+    pub fn take_change(&mut self) -> Option<&NavState> {
+        std::mem::take(&mut self.changed).then_some(&self.state)
+    }
+
+    /// One phone->car frame on the HUD channel (never relayed). Returns a reply message for the phone.
+    pub fn phone(&mut self, h: Header, plain: &[u8]) -> crate::Result<Option<Vec<u8>>> {
+        if h.flags & FIRST != 0 {
+            self.asm = Some(Vec::new());
+        }
+        let Some(msg) = self.asm.as_mut() else {
+            // A continuation without its first frame: nothing to assemble.
+            return Ok(None);
+        };
+        msg.extend_from_slice(plain);
+        if msg.len() > MAX_MSG {
+            return Err(format!("nav: message exceeds {MAX_MSG} bytes").into());
+        }
+        if h.flags & LAST == 0 {
+            return Ok(None);
+        }
+        let msg = self.asm.take().unwrap_or_default();
+        Ok(self.message(&msg))
+    }
+
+    fn message(&mut self, msg: &[u8]) -> Option<Vec<u8>> {
+        let id = u16::from_be_bytes(*msg.first_chunk()?);
+        let body = &msg[2..];
+        let s = &mut self.state;
+        let before = s.clone();
+        match id {
+            x if x == MESSAGE_CHANNEL_OPEN_REQUEST as u16 => {
+                info!("nav: phone opened the HUD channel");
+                let mut r = ChannelOpenResponse::new();
+                r.set_status(MessageStatus::STATUS_SUCCESS);
+                let mut out = (MESSAGE_CHANNEL_OPEN_RESPONSE as u16).to_be_bytes().to_vec();
+                r.write_to_vec(&mut out).ok()?;
+                return Some(out);
+            }
+            x if x == INSTRUMENT_CLUSTER_START as u16 => info!("nav: HUD start"),
+            x if x == INSTRUMENT_CLUSTER_STOP as u16 => {
+                info!("nav: HUD stop");
+                *s = NavState::default();
+            }
+            x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATUS as u16 => {
+                if let Ok(m) = NavigationStatus::parse_from_bytes(body) {
+                    s.active = m.status() == NavigationStatusEnum::ACTIVE
+                        || m.status() == NavigationStatusEnum::REROUTING;
+                    if !s.active {
+                        *s = NavState::default();
+                    }
+                }
+            }
+            x if x == INSTRUMENT_CLUSTER_NAVIGATION_TURN_EVENT as u16 => {
+                if let Ok(m) = NavigationNextTurnEvent::parse_from_bytes(body) {
+                    s.active = true;
+                    s.maneuver = legacy_maneuver(&m);
+                    s.exit = m.turn_number();
+                    s.road = m.road().to_owned();
+                    s.image = m.image().to_vec();
+                }
+            }
+            x if x == INSTRUMENT_CLUSTER_NAVIGATION_DISTANCE_EVENT as u16 => {
+                if let Ok(m) = NavigationNextTurnDistanceEvent::parse_from_bytes(body) {
+                    s.active = true;
+                    s.meters = m.distance_meters();
+                    s.seconds = m.time_to_turn_seconds();
+                    s.unit = m.display_distance_unit().value();
+                    s.value = if m.has_display_distance_e3() {
+                        legacy_value(m.display_distance_e3(), s.unit)
+                    } else {
+                        String::new()
+                    };
+                }
+            }
+            x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATE as u16 => {
+                if let Ok(m) = NavigationState::parse_from_bytes(body) {
+                    if let Some(step) = m.steps.first() {
+                        s.active = true;
+                        s.maneuver = step.maneuver.type_().value();
+                        s.exit = step.maneuver.roundabout_exit_number();
+                        s.road = step.road.name().to_owned();
+                        if s.road.is_empty() {
+                            if let Some(t) = step.cue.alternate_text.first() {
+                                s.road = t.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            x if x == INSTRUMENT_CLUSTER_NAVIGATION_CURRENT_POSITION as u16 => {
+                if let Ok(m) = NavigationCurrentPosition::parse_from_bytes(body) {
+                    if let Some(d) = m.step_distance.as_ref() {
+                        s.active = true;
+                        s.meters = d.distance.meters();
+                        s.seconds = d.time_to_step_seconds().try_into().unwrap_or(-1);
+                        s.value = d.distance.display_value().to_owned();
+                        s.unit = d.distance.display_units().value();
+                    }
+                    if let Some(d) = m.destination_distances.first() {
+                        s.arrival_seconds = if d.has_time_to_arrival_seconds() {
+                            d.time_to_arrival_seconds().try_into().unwrap_or(-1)
+                        } else {
+                            -1
+                        };
+                        s.eta = d.estimated_time_at_arrival().to_owned();
+                    }
+                }
+            }
+            x => warn!("nav: unhandled message {x:#06x}, {} bytes", body.len()),
+        }
+        if *s != before {
+            self.changed = true;
+        }
+        None
+    }
+}
+
+/// Frame flags for a single-frame reply to a frame with `flags`.
+pub fn reply_flags(flags: u8) -> u8 {
+    (flags & !MASK) | FIRST | LAST
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::ENCRYPTED;
+
+    fn frame(msg: &[u8]) -> (Header, Vec<u8>) {
+        let h = Header {
+            ch: 9,
+            flags: ENCRYPTED | FIRST | LAST,
+            total: 0,
+            hlen: 4,
+            len: msg.len(),
+        };
+        (h, msg.to_vec())
+    }
+
+    fn msg(id: u16, m: &impl Message) -> Vec<u8> {
+        let mut v = id.to_be_bytes().to_vec();
+        m.write_to_vec(&mut v).unwrap();
+        v
+    }
+
+    #[test]
+    fn declared_once_on_a_free_channel() {
+        let mut sdr = ServiceDiscoveryResponse::new();
+        for id in [1, 2, 4] {
+            let mut s = Service::new();
+            s.set_id(id);
+            sdr.services.push(s);
+        }
+        assert_eq!(declare(&mut sdr), Some(3));
+        let n = sdr.services.last().unwrap().navigation_status_service.as_ref().unwrap();
+        assert_eq!(n.type_(), InstrumentClusterType::IMAGE);
+        assert_eq!(n.image_options.width(), IMAGE_SIDE);
+        // The car's own (or an already added) service: left alone
+        assert_eq!(declare(&mut sdr), None);
+        assert_eq!(sdr.services.len(), 4);
+    }
+
+    #[test]
+    fn channel_open_is_answered() {
+        let mut nav = Nav::default();
+        let mut req = ChannelOpenRequest::new();
+        req.set_priority(0);
+        req.set_service_id(9);
+        let (h, p) = frame(&msg(MESSAGE_CHANNEL_OPEN_REQUEST as u16, &req));
+        let r = nav.phone(h, &p).unwrap().unwrap();
+        assert_eq!(u16::from_be_bytes([r[0], r[1]]), MESSAGE_CHANNEL_OPEN_RESPONSE as u16);
+        let resp = ChannelOpenResponse::parse_from_bytes(&r[2..]).unwrap();
+        assert_eq!(resp.status(), MessageStatus::STATUS_SUCCESS);
+        assert_eq!(reply_flags(h.flags), h.flags);
+        assert!(nav.take_change().is_none());
+    }
+
+    #[test]
+    fn legacy_turn_and_distance() {
+        let mut nav = Nav::default();
+        let mut t = NavigationNextTurnEvent::new();
+        t.set_road("Str. Valea Trandafirilor".into());
+        t.set_turn_side(navigation_next_turn_event::TurnSide::LEFT);
+        t.set_event(navigation_next_turn_event::NextTurnEnum::TURN);
+        t.set_image(vec![0x89, b'P', b'N', b'G']);
+        let (h, p) = frame(&msg(INSTRUMENT_CLUSTER_NAVIGATION_TURN_EVENT as u16, &t));
+        assert!(nav.phone(h, &p).unwrap().is_none());
+        let mut d = NavigationNextTurnDistanceEvent::new();
+        d.set_distance_meters(1234);
+        d.set_time_to_turn_seconds(60);
+        d.set_display_distance_e3(1200);
+        d.set_display_distance_unit(navigation_next_turn_distance_event::DistanceUnits::KILOMETERS_P1);
+        let (h, p) = frame(&msg(INSTRUMENT_CLUSTER_NAVIGATION_DISTANCE_EVENT as u16, &d));
+        nav.phone(h, &p).unwrap();
+        let s = nav.take_change().unwrap().clone();
+        assert!(s.active);
+        assert_eq!(s.maneuver, navigation_maneuver::NavigationType::TURN_NORMAL_LEFT.value());
+        assert_eq!((s.meters, s.seconds, s.value.as_str()), (1234, 60, "1.2"));
+        assert_eq!(s.road, "Str. Valea Trandafirilor");
+        assert_eq!(s.image.len(), 4);
+        assert!(nav.take_change().is_none());
+        // Navigation ends: the HUD clears
+        let mut st = NavigationStatus::new();
+        st.set_status(NavigationStatusEnum::INACTIVE);
+        let (h, p) = frame(&msg(INSTRUMENT_CLUSTER_NAVIGATION_STATUS as u16, &st));
+        nav.phone(h, &p).unwrap();
+        assert_eq!(nav.take_change(), Some(&NavState::default()));
+    }
+
+    #[test]
+    fn state_and_position() {
+        let mut nav = Nav::default();
+        let mut m = NavigationState::new();
+        let mut step = NavigationStep::new();
+        step.maneuver
+            .mut_or_insert_default()
+            .set_type(navigation_maneuver::NavigationType::ROUNDABOUT_ENTER_AND_EXIT_CCW);
+        step.maneuver.mut_or_insert_default().set_roundabout_exit_number(2);
+        step.cue.mut_or_insert_default().alternate_text.push("Bd. Dacia".into());
+        m.steps.push(step);
+        let (h, p) = frame(&msg(INSTRUMENT_CLUSTER_NAVIGATION_STATE as u16, &m));
+        nav.phone(h, &p).unwrap();
+        let mut pos = NavigationCurrentPosition::new();
+        let d = pos.step_distance.mut_or_insert_default();
+        d.set_time_to_step_seconds(16);
+        let dist = d.distance.mut_or_insert_default();
+        dist.set_meters(40);
+        dist.set_display_value("40".into());
+        dist.set_display_units(navigation_distance::DistanceUnits::METERS);
+        let mut dest = NavigationDestinationDistance::new();
+        dest.set_time_to_arrival_seconds(838);
+        dest.set_estimated_time_at_arrival("20:57".into());
+        pos.destination_distances.push(dest);
+        let (h, p) = frame(&msg(INSTRUMENT_CLUSTER_NAVIGATION_CURRENT_POSITION as u16, &pos));
+        nav.phone(h, &p).unwrap();
+        let s = nav.take_change().unwrap();
+        assert_eq!((s.exit, s.road.as_str(), s.meters, s.seconds), (2, "Bd. Dacia", 40, 16));
+        assert_eq!((s.value.as_str(), s.unit), ("40", navigation_distance::DistanceUnits::METERS.value()));
+        assert_eq!((s.arrival_seconds, s.eta.as_str()), (838, "20:57"));
+    }
+
+    #[test]
+    fn multi_frame_message() {
+        let mut nav = Nav::default();
+        let mut t = NavigationNextTurnEvent::new();
+        t.set_road("X".into());
+        t.set_image(vec![7; 20_000]);
+        let m = msg(INSTRUMENT_CLUSTER_NAVIGATION_TURN_EVENT as u16, &t);
+        let (a, b) = m.split_at(10_000);
+        let h = |flags| Header {
+            ch: 9,
+            flags,
+            total: m.len() as u32,
+            hlen: 8,
+            len: 0,
+        };
+        assert!(nav.phone(h(ENCRYPTED | FIRST), a).unwrap().is_none());
+        assert!(nav.take_change().is_none());
+        nav.phone(h(ENCRYPTED | LAST), b).unwrap();
+        assert_eq!(nav.take_change().unwrap().image.len(), 20_000);
+    }
+}

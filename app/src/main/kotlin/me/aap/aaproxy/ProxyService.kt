@@ -45,6 +45,9 @@ class ProxyService : Service() {
         // carries no L2CAP at all until Bluetooth is restarted. So RFCOMM waits for a link this old.
         private const val SETTLE_MS = 3_000L
         private const val ACTION_ABSENT = "me.aap.aaproxy.ABSENT"
+
+        // Notification action: show or hide the navigation hints over the video (NavHud)
+        private const val ACTION_HUD = "me.aap.aaproxy.HUD"
         private val _status = MutableStateFlow("Stopped")
         private val _running = MutableStateFlow(false)
         private var session: Thread? = null
@@ -114,6 +117,13 @@ class ProxyService : Service() {
     ): Int {
         nm.createNotificationChannel(NotificationChannel("proxy", "Proxy", NotificationManager.IMPORTANCE_LOW))
         startForeground(1, notification(_status.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        if (intent?.action == ACTION_HUD) {
+            Prefs(this).run { navHudShow = !navHudShow }
+            NavHud.refresh()
+            nm.notify(1, notification(_status.value))
+            if (own?.isAlive != true) stopSelf()
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_ABSENT) {
             linkUp = 0L
             if (live) {
@@ -153,8 +163,9 @@ class ProxyService : Service() {
         super.onDestroy()
     }
 
-    private fun notification(text: String) =
-        Notification
+    private fun notification(text: String): Notification {
+        val prefs = Prefs(this)
+        return Notification
             .Builder(this, "proxy")
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("AA Proxy")
@@ -162,7 +173,21 @@ class ProxyService : Service() {
             .setOngoing(true)
             .setContentIntent(
                 PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE),
-            ).build()
+            ).apply {
+                if (prefs.navHud) {
+                    val ctx = this@ProxyService
+                    val hud =
+                        PendingIntent.getService(
+                            ctx,
+                            1,
+                            Intent(ctx, ProxyService::class.java).setAction(ACTION_HUD),
+                            PendingIntent.FLAG_IMMUTABLE,
+                        )
+                    val label = getString(if (prefs.navHudShow) R.string.hud_action_hide else R.string.hud_action_show)
+                    addAction(Notification.Action.Builder(null, label, hud).build())
+                }
+            }.build()
+    }
 
     private fun status(s: String) {
         Log.i(TAG, "Status: $s")
@@ -250,6 +275,7 @@ class ProxyService : Service() {
                         Native.run(phoneFd, carFd, certs.path, prefs.dpi, prefs.flags, if (Diag.on) 1 else 0)
                     } finally {
                         live = false
+                        handler.post(NavHud::reset)
                         closeAll(boot, wifi)
                     }
                 // A used-up server accepts but never answers

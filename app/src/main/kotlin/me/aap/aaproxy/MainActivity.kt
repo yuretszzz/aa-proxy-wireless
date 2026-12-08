@@ -222,6 +222,44 @@ class MainActivity : ComponentActivity() {
                     Hint(stringResource(R.string.changes_hint))
                 }
 
+                Section(stringResource(R.string.hud)) {
+                    var hud by remember { mutableStateOf(prefs.navHud) }
+                    Toggle(stringResource(R.string.hud), stringResource(R.string.hud_desc), prefs::navHud) {
+                        hud = prefs.navHud
+                        NavHud.refresh()
+                    }
+                    if (hud) {
+                        Toggle(stringResource(R.string.hud_show), stringResource(R.string.hud_show_desc), prefs::navHudShow) {
+                            NavHud.refresh()
+                        }
+                        var dist by remember { mutableStateOf(prefs.navHudDistance.toString()) }
+                        OutlinedTextField(
+                            dist,
+                            { v ->
+                                if (v.length <= 5 && v.all(Char::isDigit)) {
+                                    dist = v
+                                    v.toIntOrNull()?.let {
+                                        prefs.navHudDistance = it
+                                        NavHud.refresh()
+                                    }
+                                }
+                            },
+                            Modifier.fillMaxWidth(),
+                            label = { Text(stringResource(R.string.hud_distance)) },
+                            supportingText = { Text(stringResource(R.string.hud_distance_desc)) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        )
+                        Toggle(stringResource(R.string.hud_street), stringResource(R.string.hud_street_desc), prefs::navHudStreet) {
+                            NavHud.refresh()
+                        }
+                        Toggle(stringResource(R.string.hud_eta_title), stringResource(R.string.hud_eta_desc), prefs::navHudEta) {
+                            NavHud.refresh()
+                        }
+                    }
+                    Hint(stringResource(R.string.changes_hint))
+                }
+
                 CollapsibleSection(
                     stringResource(R.string.diag),
                     diagExpanded,

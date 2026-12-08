@@ -40,6 +40,25 @@
 	<string name="dev_desc">Enables the Android Auto capabilities for testing and development.</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
 
+	<string name="hud">Navigation hints over video</string>
+	<string name="hud_desc">Shows the next turn and its distance in the top left corner of the car screen, e.g. over a full-screen video. The proxy tells Android Auto the car has an instrument cluster, so navigation apps send turn-by-turn data to it. While a hint is shown, the phone re-encodes the video, which costs battery and adds some delay.</string>
+	<string name="hud_show">Show hints</string>
+	<string name="hud_show_desc">Also switchable from the proxy notification while driving.</string>
+	<string name="hud_distance">Show within (meters)</string>
+	<string name="hud_distance_desc">Distance to the next maneuver at which the hint appears.</string>
+	<string name="hud_street">Street name</string>
+	<string name="hud_street_desc">Adds the street of the next maneuver below the distance.</string>
+	<string name="hud_eta">Arrive %1$s</string>
+	<string name="hud_eta_title">Arrival time</string>
+	<string name="hud_eta_desc">Adds the estimated arrival time below the distance, when the navigation app reports it.</string>
+	<string name="hud_action_show">Show hints</string>
+	<string name="hud_action_hide">Hide hints</string>
+	<string name="hud_m">%1$s m</string>
+	<string name="hud_km">%1$s km</string>
+	<string name="hud_mi">%1$s mi</string>
+	<string name="hud_ft">%1$s ft</string>
+	<string name="hud_yd">%1$s yd</string>
+
 	<string name="diag">Diagnostics</string>
 	<string name="diag_toggle">Detailed logging</string>
 	<string name="diag_desc">Saves more detailed logs on the phone, which costs a little battery and storage. The logs never contain passwords or keys, but they may include device names and addresses.</string>

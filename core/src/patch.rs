@@ -12,6 +12,7 @@ use protobuf::Message;
 pub const FLAG_NO_TAP_RESTRICTION: i32 = 1;
 pub const FLAG_VIDEO_IN_MOTION: i32 = 2;
 pub const FLAG_DEVELOPER_MODE: i32 = 4;
+pub const FLAG_NAV_HUD: i32 = 8;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -23,6 +24,8 @@ pub struct Opts {
     pub no_tap_restriction: bool,
     pub video_in_motion: bool,
     pub developer_mode: bool,
+    /// Declare a navigation status channel to the phone for the HUD (`nav`).
+    pub nav_hud: bool,
 }
 
 impl Opts {
@@ -33,6 +36,7 @@ impl Opts {
             no_tap_restriction: flags & FLAG_NO_TAP_RESTRICTION != 0,
             video_in_motion: flags & FLAG_VIDEO_IN_MOTION != 0,
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
+            nav_hud: flags & FLAG_NAV_HUD != 0,
         }
     }
 }
@@ -40,18 +44,28 @@ impl Opts {
 pub struct Patcher {
     opts: Opts,
     sensor: Option<u8>,
+    /// The HUD navigation channel declared to the phone.
+    nav: Option<u8>,
 }
 
 impl Patcher {
     pub fn new(opts: Opts) -> Self {
-        Self { opts, sensor: None }
+        Self {
+            opts,
+            sensor: None,
+            nav: None,
+        }
+    }
+
+    pub fn nav(&self) -> Option<u8> {
+        self.nav
     }
 
     /// True if car->phone messages on `channel` may be patched, so the relay must deliver them reassembled.
     pub fn wants(&self, channel: u8) -> bool {
         let o = self.opts;
         match channel {
-            0 => o.dpi > 0 || o.no_tap_restriction || o.video_in_motion || o.developer_mode,
+            0 => o.dpi > 0 || o.no_tap_restriction || o.video_in_motion || o.developer_mode || o.nav_hud,
             ch => self.sensor == Some(ch),
         }
     }
@@ -67,8 +81,14 @@ impl Patcher {
         let id = u16::from_be_bytes(id);
         match channel {
             0 if id == MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 => {
-                let (opts, sensor) = (self.opts, &mut self.sensor);
-                apply(msg, |sdr| patch_sdr(opts, sensor, sdr))
+                let (opts, sensor, nav) = (self.opts, &mut self.sensor, &mut self.nav);
+                apply(msg, |sdr: &mut ServiceDiscoveryResponse| {
+                    let changed = patch_sdr(opts, sensor, sdr);
+                    if opts.nav_hud {
+                        *nav = crate::nav::declare(sdr);
+                    }
+                    changed | nav.is_some()
+                })
             }
             ch if ch != 0 && id == SENSOR_MESSAGE_BATCH as u16 => apply(msg, patch_batch),
             _ => Ok(false),
@@ -447,12 +467,13 @@ mod tests {
         assert_eq!(Opts::from_flags(-1, 0).dpi, 0);
         assert_eq!(Opts::from_flags(65_536, 0).dpi, 0);
         assert_eq!(
-            Opts::from_flags(160, 7),
+            Opts::from_flags(160, 15),
             Opts {
                 dpi: 160,
                 no_tap_restriction: true,
                 video_in_motion: true,
-                developer_mode: true
+                developer_mode: true,
+                nav_hud: true
             }
         );
     }

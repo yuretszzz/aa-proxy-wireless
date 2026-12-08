@@ -71,6 +71,8 @@ pub trait Codec {
     fn stop(&mut self);
     /// The car's video geometry became known or changed.
     fn screen(&mut self, _size: (i32, i32), _view: [i32; 4], _dpi: i32) {}
+    /// The navigation HUD state changed (`nav`).
+    fn nav(&mut self, _state: &crate::nav::NavState) {}
 }
 
 #[derive(Default)]
@@ -254,6 +256,13 @@ impl Overlay {
             bitrate: 8_000_000,
             car: Vec::new(),
             phone: Vec::new(),
+        }
+    }
+
+    /// Hands a navigation HUD state change to the app.
+    pub fn nav(&mut self, state: &crate::nav::NavState) {
+        if let Some(c) = self.codec.as_mut() {
+            c.nav(state);
         }
     }
 

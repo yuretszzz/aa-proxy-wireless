@@ -100,22 +100,28 @@ object Overlay {
                         key: String,
                         def: Float,
                     ) = intent.getFloatExtra(key, def).let { if (it.isNaN()) def else it.coerceIn(0f, 1f) }
-                    image =
-                        Image(
-                            b,
-                            pos(EXTRA_X, 0.5f),
-                            pos(EXTRA_Y, 0f),
-                            intent.getLongExtra(EXTRA_TIMEOUT, 5_000L).coerceIn(100L, 60_000L),
-                        )
-                    main.removeCallbacks(timer)
-                    main.postDelayed(timer, DRAW_WAIT_MS)
-                    tc?.redraw()
-                    Native.overlay(true)
+                    show(b, pos(EXTRA_X, 0.5f), pos(EXTRA_Y, 0f), intent.getLongExtra(EXTRA_TIMEOUT, 5_000L))
                 } catch (e: Exception) {
                     Log.e(TAG, "Overlay intent rejected", e)
                 }
             }
         }
+
+    /** Main thread: shows [b] at relative ([x], [y]) of the visible area until [timeout] ms after it is drawn. */
+    internal fun show(
+        b: Bitmap,
+        x: Float,
+        y: Float,
+        timeout: Long,
+    ): Image {
+        val img = Image(b, x, y, timeout.coerceIn(100L, 60_000L))
+        image = img
+        main.removeCallbacks(timer)
+        main.postDelayed(timer, DRAW_WAIT_MS)
+        tc?.redraw()
+        Native.overlay(true)
+        return img
+    }
 
     /** Main thread. */
     fun hide() {
@@ -169,6 +175,27 @@ object Overlay {
         tc?.input(buf, ptsUs, key)
     }
 
+    /** Height of the visible area of the car's video in pixels; 0 until known. */
+    @Volatile
+    var viewHeight = 0
+        private set
+
+    @Suppress("unused") // JNI upcall
+    @JvmStatic
+    fun nav(
+        active: Boolean,
+        maneuver: Int,
+        exit: Int,
+        road: String,
+        meters: Int,
+        seconds: Int,
+        value: String,
+        unit: Int,
+        image: ByteArray,
+        arrivalSeconds: Int,
+        eta: String,
+    ) = NavHud.update(active, maneuver, exit, road, meters, seconds, value, unit, image, arrivalSeconds, eta)
+
     @Suppress("unused") // JNI upcall
     @JvmStatic
     fun screen(
@@ -181,6 +208,7 @@ object Overlay {
         dpi: Int,
     ) {
         Log.i(TAG, "Screen ${width}x$height, view $vx,$vy ${vw}x$vh, dpi $dpi")
+        viewHeight = vh
         app?.let {
             broadcast(
                 it,

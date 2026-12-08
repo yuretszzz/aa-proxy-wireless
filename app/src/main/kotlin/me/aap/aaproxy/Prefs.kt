@@ -37,6 +37,15 @@ class Prefs(
     var noTapRestriction by flag()
     var videoInMotion by flag()
     var developerMode by flag(true)
+
+    // Navigation hints over the car's video (NavHud): the channel, whether shown now, and when
+    var navHud by flag()
+    var navHudShow by flag()
+    var navHudStreet by flag()
+    var navHudEta by flag(true)
+    var navHudDistance: Int
+        get() = sp.getInt("navHudDistance", 500)
+        set(v) = sp.edit { putInt("navHudDistance", v) }
     var diag by flag()
     var autoUpdate by flag()
 
@@ -44,7 +53,8 @@ class Prefs(
         get() =
             (if (noTapRestriction) Native.FLAG_NO_TAP_RESTRICTION else 0) or
                 (if (videoInMotion) Native.FLAG_VIDEO_IN_MOTION else 0) or
-                (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0)
+                (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0) or
+                (if (navHud) Native.FLAG_NAV_HUD else 0)
 
     private fun flag(default: Boolean = false) =
         object : ReadWriteProperty<Any?, Boolean> {
