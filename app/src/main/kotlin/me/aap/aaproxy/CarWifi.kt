@@ -124,8 +124,10 @@ class CarWifi(
                 }
             try {
                 s.tcpNoDelay = true
-                // DSCP AF41 -> WMM AC_VI (Video) so car traffic beats best-effort while keeping A-MPDU
-                s.trafficClass = TOS_AF41
+                // Experiment: no DSCP mark. Native gearhead connects to AAWireless gen1 with TOS 0;
+                // with AF41 (0x88) every SYN to 10.42.1.1:5000 timed out (ETIMEDOUT).
+                if (USE_DSCP) s.trafficClass = TOS_AF41
+                Diag.log { "HU TCP connect $ip:$port tos=${s.trafficClass}" }
                 s.connect(InetSocketAddress(ip, port), minOf(5000, timeoutMs).toInt())
                 return s
             } catch (e: IOException) {
@@ -151,6 +153,7 @@ class CarWifi(
 
     private companion object {
         const val TOS_AF41 = 0x88
+        const val USE_DSCP = false
         val WPA_MODES = intArrayOf(0, 4, 8, 12)
     }
 }

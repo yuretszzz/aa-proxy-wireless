@@ -236,15 +236,28 @@ class CarBootstrap(
         send(START_RSP, encode(listOf(3 to 0L)))
         repeat(8) {
             val f = poll(left()) ?: throw timeout()
-            if (f.id == WIFI_INFO_RSP) {
-                val m = decode(f.data)
-                return CarEndpoint(
-                    ip,
-                    port,
-                    CarWifiInfo(m.str(1).orEmpty(), m.str(2).orEmpty(), m.str(3).orEmpty(), m.long(4)?.toInt() ?: 0),
-                )
+            when (f.id) {
+                WIFI_INFO_RSP -> {
+                    val m = decode(f.data)
+                    return CarEndpoint(
+                        ip,
+                        port,
+                        CarWifiInfo(m.str(1).orEmpty(), m.str(2).orEmpty(), m.str(3).orEmpty(), m.long(4)?.toInt() ?: 0),
+                    )
+                }
+
+                // AAWireless gen1 sends WifiStartRequest twice; gearhead answers each one
+                // (WifiInfoRequest + WifiStartResponse), the proxy used to ignore the second.
+                START_REQ -> {
+                    Diag.log { "Car re-sent WifiStartRequest, answering again" }
+                    send(WIFI_INFO_REQ)
+                    send(START_RSP, encode(listOf(3 to 0L)))
+                }
+
+                else -> {
+                    Diag.log { "Ignoring car frame ${f.id}" }
+                }
             }
-            Diag.log { "Ignoring car frame ${f.id}" }
         }
         throw IOException("no WifiInfoResponse from car")
     }

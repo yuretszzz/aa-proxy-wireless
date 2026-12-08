@@ -29,7 +29,7 @@ import kotlin.concurrent.thread
 
 /** Updates the app from the latest GitHub release; the system only accepts an APK signed with the same key. */
 object Updater {
-    private const val LATEST = "https://api.github.com/repos/AndreyPavlenko/aa-proxy-wireless/releases/latest"
+    private const val LATEST = "https://api.github.com/repos/yuretszzz/aa-proxy-wireless/releases/latest"
     private const val TIMEOUT = 30_000
     private const val JOB = 1
     private const val NOTIFICATION = 2

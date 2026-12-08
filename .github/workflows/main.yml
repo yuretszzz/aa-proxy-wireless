@@ -34,10 +34,6 @@ jobs:
             ${{ secrets.ANDROID_STORE_PASSWORD == '' && 'ANDROID_STORE_PASSWORD' || '' }}
             ${{ secrets.ANDROID_KEY_ALIAS == '' && 'ANDROID_KEY_ALIAS' || '' }}
             ${{ secrets.ANDROID_KEY_PASSWORD == '' && 'ANDROID_KEY_PASSWORD' || '' }}
-            ${{ secrets.AA_HU_CERT == '' && 'AA_HU_CERT' || '' }}
-            ${{ secrets.AA_HU_KEY == '' && 'AA_HU_KEY' || '' }}
-            ${{ secrets.AA_MD_CERT == '' && 'AA_MD_CERT' || '' }}
-            ${{ secrets.AA_MD_KEY == '' && 'AA_MD_KEY' || '' }}
         run: |
           missing=$(echo $MISSING)
           [ -z "$missing" ] || { echo "Missing secrets: $missing" >&2; exit 1; }
@@ -108,10 +104,16 @@ jobs:
           dir="$RUNNER_TEMP/signing"
           mkdir -p "$dir"
           base64 -d <<< "$KEYSTORE" > "$dir/release.jks"
-          printf '%s\n' "$HU_CERT" > "$dir/hu_cert.pem"
-          printf '%s\n' "$HU_KEY" > "$dir/hu_key.pem"
-          printf '%s\n' "$MD_CERT" > "$dir/md_cert.pem"
-          printf '%s\n' "$MD_KEY" > "$dir/md_key.pem"
+          if [ -n "$HU_CERT" ] && [ -n "$HU_KEY" ] && [ -n "$MD_CERT" ] && [ -n "$MD_KEY" ]; then
+            printf '%s\n' "$HU_CERT" > "$dir/hu_cert.pem"
+            printf '%s\n' "$HU_KEY" > "$dir/hu_key.pem"
+            printf '%s\n' "$MD_CERT" > "$dir/md_cert.pem"
+            printf '%s\n' "$MD_KEY" > "$dir/md_key.pem"
+          else
+            # No AA certificates in secrets: test certs, enough to debug the Wi-Fi/TCP stage only
+            echo "::warning::AA_* secrets not set, bundling core/testdata certificates (TLS with a real car will fail)"
+            cp core/testdata/hu_cert.pem core/testdata/hu_key.pem core/testdata/md_cert.pem core/testdata/md_key.pem "$dir/"
+          fi
           {
             printf 'sdk.dir=%s\n' "${ANDROID_HOME//\\/\\\\}"
             printf 'storeFile=%s\n' "${dir//\\/\\\\}/release.jks"
