@@ -143,9 +143,22 @@ fn service_kind(s: &Service) -> String {
             n.minimum_interval_ms()
         );
     }
-    let kind = if s.sensor_source_service.is_some() {
-        "sensors"
-    } else if s.input_source_service.is_some() {
+    if let Some(v) = s.vendor_extension_service.as_ref() {
+        let data = v.data();
+        let hex: String = data.iter().take(64).map(|b| format!("{b:02x}")).collect();
+        return format!(
+            "vendor_extension(name={:?} apps=[{}] data={}B{})",
+            v.service_name(),
+            v.package_white_list.join(" "),
+            data.len(),
+            if hex.is_empty() { String::new() } else { format!(" {hex}") }
+        );
+    }
+    if let Some(src) = s.sensor_source_service.as_ref() {
+        let list: Vec<String> = src.sensors.iter().map(|x| format!("{:?}", x.sensor_type())).collect();
+        return format!("sensors({})", list.join(" "));
+    }
+    let kind = if s.input_source_service.is_some() {
         "input"
     } else if s.media_source_service.is_some() {
         "mic"
@@ -159,8 +172,6 @@ fn service_kind(s: &Service) -> String {
         "phone_status"
     } else if s.media_browser_service.is_some() {
         "media_browser"
-    } else if s.vendor_extension_service.is_some() {
-        "vendor_extension"
     } else if s.generic_notification_service.is_some() {
         "notifications"
     } else if s.wifi_projection_service.is_some() {
@@ -386,7 +397,18 @@ mod tests {
     #[test]
     fn services_listed() {
         let mut r: ServiceDiscoveryResponse = parse(&sdr());
-        assert_eq!(services(&r), "1:video_sink(DISPLAY_TYPE_MAIN), 2:sensors");
+        assert_eq!(
+            services(&r),
+            "1:video_sink(DISPLAY_TYPE_MAIN), 2:sensors(SENSOR_SPEED SENSOR_GEAR SENSOR_GYROSCOPE_DATA)"
+        );
+        let mut ext = Service::new();
+        ext.set_id(10);
+        let v = ext.vendor_extension_service.mut_or_insert_default();
+        v.set_service_name("com.example.ext".into());
+        v.package_white_list = vec!["a.b".into(), "c.d".into()];
+        v.set_data(vec![0xab, 0x01]);
+        r.services.push(ext);
+        assert!(services(&r).ends_with(", 10:vendor_extension(name=\"com.example.ext\" apps=[a.b c.d] data=2B ab01)"));
         let mut nav = Service::new();
         nav.set_id(8);
         let n = nav.navigation_status_service.mut_or_insert_default();
