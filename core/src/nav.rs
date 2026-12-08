@@ -42,6 +42,34 @@ pub struct NavState {
     pub arrival_seconds: i32,
     /// Arrival time as the phone formats it ("20:56"); empty if unknown.
     pub eta: String,
+    /// The maneuver after the next one ("then"), as `maneuver`; 0 if none (only the newer API sends it).
+    pub then: i32,
+    pub then_exit: i32,
+    /// Lanes of the next maneuver, left to right: `NavigationLane.LaneDirection.Shape` bits (1 << shape)
+    /// in the low 16 bits, the highlighted (recommended) ones shifted by 16; empty if none.
+    pub lanes: Vec<i32>,
+}
+
+impl NavState {
+    /// One log line, without the image bytes and the street name.
+    pub fn summary(&self) -> String {
+        format!(
+            "active={} maneuver={} exit={} meters={} seconds={} value={:?} unit={} image={}B arrival={}s eta={:?} then={} lanes={:x?} road={}ch",
+            self.active,
+            self.maneuver,
+            self.exit,
+            self.meters,
+            self.seconds,
+            self.value,
+            self.unit,
+            self.image.len(),
+            self.arrival_seconds,
+            self.eta,
+            self.then,
+            self.lanes,
+            self.road.chars().count()
+        )
+    }
 }
 
 /// Adds the HUD's navigation status service to `sdr` unless the car declares one; returns its channel.
@@ -217,6 +245,19 @@ impl Nav {
                                 s.road = t.clone();
                             }
                         }
+                        s.lanes = step
+                            .lanes
+                            .iter()
+                            .map(|l| {
+                                l.lane_directions.iter().fold(0, |acc, d| {
+                                    let bit = 1 << (d.shape().value() & 15);
+                                    acc | bit | if d.is_highlighted() { bit << 16 } else { 0 }
+                                })
+                            })
+                            .collect();
+                        let next = m.steps.get(1);
+                        s.then = next.map_or(0, |n| n.maneuver.type_().value());
+                        s.then_exit = next.map_or(0, |n| n.maneuver.roundabout_exit_number());
                     }
                 }
             }
@@ -349,7 +390,23 @@ mod tests {
             .set_type(navigation_maneuver::NavigationType::ROUNDABOUT_ENTER_AND_EXIT_CCW);
         step.maneuver.mut_or_insert_default().set_roundabout_exit_number(2);
         step.cue.mut_or_insert_default().alternate_text.push("Bd. Dacia".into());
+        use navigation_lane::lane_direction::Shape;
+        for dirs in [&[(Shape::NORMAL_LEFT, false)][..], &[(Shape::STRAIGHT, true), (Shape::SLIGHT_RIGHT, false)]] {
+            let mut lane = NavigationLane::new();
+            for &(shape, hl) in dirs {
+                let mut d = navigation_lane::LaneDirection::new();
+                d.set_shape(shape);
+                d.set_is_highlighted(hl);
+                lane.lane_directions.push(d);
+            }
+            step.lanes.push(lane);
+        }
         m.steps.push(step);
+        let mut then = NavigationStep::new();
+        then.maneuver
+            .mut_or_insert_default()
+            .set_type(navigation_maneuver::NavigationType::TURN_NORMAL_LEFT);
+        m.steps.push(then);
         let (h, p) = frame(&msg(INSTRUMENT_CLUSTER_NAVIGATION_STATE as u16, &m));
         nav.phone(h, &p).unwrap();
         let mut pos = NavigationCurrentPosition::new();
@@ -369,6 +426,9 @@ mod tests {
         assert_eq!((s.exit, s.road.as_str(), s.meters, s.seconds), (2, "Bd. Dacia", 40, 16));
         assert_eq!((s.value.as_str(), s.unit), ("40", navigation_distance::DistanceUnits::METERS.value()));
         assert_eq!((s.arrival_seconds, s.eta.as_str()), (838, "20:57"));
+        assert_eq!(s.then, navigation_maneuver::NavigationType::TURN_NORMAL_LEFT.value());
+        // NORMAL_LEFT=4; STRAIGHT=1 (recommended) + SLIGHT_RIGHT=3
+        assert_eq!(s.lanes, [1 << 4, (1 << 1) | (1 << 3) | (1 << 17)]);
     }
 
     #[test]

@@ -499,6 +499,9 @@ pub async fn run(
             let p = pump(&mut phone, &mut car, None, &mut ov, &mut nav, &mut plain, diag)
                 .map_err(|e| format!("phone: {e}"))?;
             if let Some(s) = nav.take_change() {
+                if diag {
+                    info!("nav: {}", s.summary());
+                }
                 ov.nav(s);
             }
             if !(c || p) {

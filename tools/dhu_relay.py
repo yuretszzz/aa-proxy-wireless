@@ -22,6 +22,19 @@ def listen(port):
     return s
 
 
+def closed(s):
+    """True if the peer has closed `s` (EOF or reset); pending data counts as open."""
+    s.setblocking(False)
+    try:
+        return s.recv(1, socket.MSG_PEEK) == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+    finally:
+        s.setblocking(True)
+
+
 def pipe(src, dst, name, done):
     total = 0
     try:
@@ -60,6 +73,12 @@ def main():
             x.start()
         for x in t:
             x.join()
+        # A side that already hung up while waiting for its pair (e.g. a timed-out proxy session): take the next one
+        for key, l in (("proxy", proxy_l), ("dhu", dhu_l)):
+            while closed(got[key]):
+                print(f"relay: {key} already closed, waiting for a new one", flush=True)
+                got[key].close()
+                accept(l, key)
         done = threading.Event()
         p, d = got["proxy"], got["dhu"]
         threading.Thread(target=pipe, args=(p, d, "proxy->dhu", done), daemon=True).start()

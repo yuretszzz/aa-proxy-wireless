@@ -148,7 +148,28 @@ fn service_kind(s: &Service) -> String {
         return if m.video_configs.is_empty() {
             format!("audio_sink({:?})", m.audio_type())
         } else {
-            format!("video_sink({:?})", m.display_type())
+            // Every configuration the car offers: resolution, fps, margins, dpi, codec
+            let configs: Vec<String> = m
+                .video_configs
+                .iter()
+                .map(|c| {
+                    let res = format!("{:?}", c.codec_resolution());
+                    let fps = if c.frame_rate == Some(VideoFrameRateType::VIDEO_FPS_60.into()) { 60 } else { 30 };
+                    let codec = if c.video_codec_type.is_some() {
+                        format!(" {:?}", c.video_codec_type())
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{}@{fps} margins {}x{} dpi {}{codec}",
+                        res.trim_start_matches("VIDEO_"),
+                        c.width_margin(),
+                        c.height_margin(),
+                        c.density()
+                    )
+                })
+                .collect();
+            format!("video_sink({:?}: {})", m.display_type(), configs.join("; "))
         };
     }
     if let Some(n) = s.navigation_status_service.as_ref() {
@@ -419,7 +440,7 @@ mod tests {
         let mut r: ServiceDiscoveryResponse = parse(&sdr());
         assert_eq!(
             services(&r),
-            "1:video_sink(DISPLAY_TYPE_MAIN), 2:sensors(SENSOR_SPEED SENSOR_GEAR SENSOR_GYROSCOPE_DATA)"
+            "1:video_sink(DISPLAY_TYPE_MAIN: 800x480@30 margins 0x0 dpi 140; 800x480@30 margins 0x0 dpi 160), 2:sensors(SENSOR_SPEED SENSOR_GEAR SENSOR_GYROSCOPE_DATA)"
         );
         let mut ext = Service::new();
         ext.set_id(10);

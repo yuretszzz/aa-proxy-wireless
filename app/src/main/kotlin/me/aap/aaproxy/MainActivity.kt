@@ -256,6 +256,9 @@ class MainActivity : ComponentActivity() {
                         Toggle(stringResource(R.string.hud_eta_title), stringResource(R.string.hud_eta_desc), prefs::navHudEta) {
                             NavHud.refresh()
                         }
+                        Toggle(stringResource(R.string.hud_keep), stringResource(R.string.hud_keep_desc), prefs::navHudKeep) {
+                            NavHud.refresh()
+                        }
                     }
                     Hint(stringResource(R.string.changes_hint))
                 }
@@ -424,6 +427,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
-        val PERMS = arrayOf(permission.BLUETOOTH_CONNECT, permission.NEARBY_WIFI_DEVICES, "android.permission.ACCESS_LOCAL_NETWORK", permission.POST_NOTIFICATIONS)
+        val PERMS =
+            arrayOf(permission.BLUETOOTH_CONNECT, permission.NEARBY_WIFI_DEVICES, permission.POST_NOTIFICATIONS) +
+                if (SDK_INT >= 37) arrayOf(permission.ACCESS_LOCAL_NETWORK) else emptyArray()
     }
 }

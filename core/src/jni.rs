@@ -146,6 +146,8 @@ impl Codec for Jni {
             let value = env.new_string(&s.value)?;
             let image = env.byte_array_from_slice(&s.image)?;
             let eta = env.new_string(&s.eta)?;
+            // "low,low,..." of NavState::lanes: hex, as an int array costs more JNI plumbing
+            let lanes = env.new_string(s.lanes.iter().map(|l| format!("{l:x}")).collect::<Vec<_>>().join(","))?;
             let args = [
                 s.active.into(),
                 s.maneuver.into(),
@@ -158,11 +160,14 @@ impl Codec for Jni {
                 (&image).into(),
                 s.arrival_seconds.into(),
                 (&eta).into(),
+                s.then.into(),
+                s.then_exit.into(),
+                (&lanes).into(),
             ];
             env.call_static_method(
                 class,
                 jni_str!("nav"),
-                jni_sig!("(ZIILjava/lang/String;IILjava/lang/String;I[BILjava/lang/String;)V"),
+                jni_sig!("(ZIILjava/lang/String;IILjava/lang/String;I[BILjava/lang/String;IILjava/lang/String;)V"),
                 &args,
             )
             .map(drop)

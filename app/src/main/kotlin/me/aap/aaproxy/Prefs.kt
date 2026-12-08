@@ -47,6 +47,7 @@ class Prefs(
     var navHudShow by flag()
     var navHudStreet by flag()
     var navHudEta by flag(true)
+    var navHudKeep by flag(true)
     var navHudDistance: Int
         get() = sp.getInt("navHudDistance", 500)
         set(v) = sp.edit { putInt("navHudDistance", v) }

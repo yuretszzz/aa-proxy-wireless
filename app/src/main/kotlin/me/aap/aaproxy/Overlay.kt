@@ -194,7 +194,25 @@ object Overlay {
         image: ByteArray,
         arrivalSeconds: Int,
         eta: String,
-    ) = NavHud.update(active, maneuver, exit, road, meters, seconds, value, unit, image, arrivalSeconds, eta)
+        then: Int,
+        thenExit: Int,
+        lanes: String,
+    ) = NavHud.update(
+        active,
+        maneuver,
+        exit,
+        road,
+        meters,
+        seconds,
+        value,
+        unit,
+        image,
+        arrivalSeconds,
+        eta,
+        then,
+        thenExit,
+        lanes.split(',').mapNotNull { it.toIntOrNull(16) }.toIntArray(),
+    )
 
     @Suppress("unused") // JNI upcall
     @JvmStatic

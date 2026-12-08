@@ -54,8 +54,11 @@
 	<string name="hud_street">Street name</string>
 	<string name="hud_street_desc">Adds the street of the next maneuver below the distance.</string>
 	<string name="hud_eta">Arrive %1$s</string>
+	<string name="hud_then">then %1$s</string>
 	<string name="hud_eta_title">Arrival time</string>
 	<string name="hud_eta_desc">Adds the estimated arrival time below the distance, when the navigation app reports it.</string>
+	<string name="hud_keep">Keep re-encoding during the route</string>
+	<string name="hud_keep_desc">Each time the hint appears or disappears, Android Auto briefly shows the navigation full screen. When on, the phone keeps re-encoding the video between maneuvers (more battery and heat) so this happens only when the route starts and ends.</string>
 	<string name="hud_action_show">Show hints</string>
 	<string name="hud_action_hide">Hide hints</string>
 	<string name="hud_m">%1$s m</string>
