@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the driver sees on the car screen and in the proxy notification; the rest of the app is English -->
+<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+	<string name="hud_eta">Прибытие %1$s</string>
+	<string name="hud_then">далее %1$s</string>
+	<string name="hud_m">%1$s м</string>
+	<string name="hud_km">%1$s км</string>
+	<string name="hud_mi">%1$s миль</string>
+	<string name="hud_ft">%1$s фт</string>
+	<string name="hud_yd">%1$s ярд</string>
+	<string name="hud_action_show">Показать подсказки</string>
+	<string name="hud_action_hide">Скрыть подсказки</string>
+</resources>
