@@ -60,7 +60,7 @@
 	<string name="hud_bar">Status bar layout</string>
 	<string name="hud_bar_desc">One thin line across the top of the screen instead of the card at the left edge.</string>
 	<string name="hud_green">Google Maps colors</string>
-	<string name="hud_green_desc">Dark green by day and teal at night (when the car reports night), as Google Maps in Android Auto; off: neutral dark grey.</string>
+	<string name="hud_green_desc">Google Maps\' teal and near-black green: teal by day, near-black at night (when the car reports night) so it does not glare over video; off: neutral dark grey.</string>
 	<string name="hud_keep">Keep re-encoding during the route</string>
 	<string name="hud_keep_desc">Each time the hint appears or disappears, Android Auto briefly shows the navigation full screen. When on, the phone keeps re-encoding the video between maneuvers (more battery and heat) so this happens only when the route starts and ends.</string>
 	<string name="hud_action_show">Show hints</string>

@@ -138,10 +138,12 @@ object NavHud {
             return
         }
         val green = prefs.navHudGreen
-        // Colored like Google Maps: green by day, teal when the car reports night
-        card = if (!green) GREY else if (s.night) TEAL else GREEN
-        chipColor = if (!green) GREEN else if (s.night) TEAL_CHIP else GREEN_CHIP
-        secondary = if (!green) SECONDARY else if (s.night) SECONDARY_ON_TEAL else SECONDARY_ON_GREEN
+        // Google Maps' colors, but swapped: Google darkens its card by day for contrast with the bright map; over video
+        // a light card at night glares, so here the teal card is for day and the near-black one for night
+        card = if (!green) GREY else if (s.night) GREEN else TEAL
+        chipColor = if (!green) GREEN_CHIP else if (s.night) GREEN_CHIP else TEAL_CHIP
+        secondary = if (!green) SECONDARY else if (s.night) SECONDARY_ON_GREEN else SECONDARY_ON_TEAL
+        fonts(app)
         val b = render(app, s, street, eta, prefs.navHudBar) ?: return hide()
         key = k
         shown = Overlay.show(b, 0f, 0f, TIMEOUT_MS)
@@ -244,9 +246,16 @@ object NavHud {
     private var card = GREEN
     private var chipColor = GREEN_CHIP
     private var secondary = SECONDARY_ON_GREEN
-    private val bold: Typeface = Typeface.DEFAULT_BOLD
-    private val medium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-    private val regular: Typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+    // Google Sans from the installed Google Maps (GoogleFonts), else the system font; set per render
+    private var bold: Typeface = Typeface.DEFAULT_BOLD
+    private var medium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    private var regular: Typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+
+    private fun fonts(ctx: Context) {
+        bold = GoogleFonts.get(ctx, "Google Sans Medium") ?: Typeface.DEFAULT_BOLD
+        medium = GoogleFonts.get(ctx, "Google Sans Medium") ?: Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        regular = GoogleFonts.get(ctx, "Google Sans Text") ?: Typeface.create("sans-serif", Typeface.NORMAL)
+    }
 
     private fun paint(
         size: Float,
@@ -271,7 +280,17 @@ object NavHud {
             c.drawBitmap(img, null, r, Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
             return
         }
-        val gp = paint(r.height() * 0.85f, bold).apply { textAlign = Paint.Align.CENTER }
+        // Google Maps' own maneuver icon, white
+        val app = Overlay.app
+        val icon = app?.let { a -> GoogleFonts.maneuverName(s.maneuver)?.let { GoogleFonts.icon(a, it) } }
+        if (icon != null) {
+            icon.setTint(Color.WHITE)
+            icon.setBounds(r.left.toInt(), r.top.toInt(), r.right.toInt(), r.bottom.toInt())
+            icon.draw(c)
+            return
+        }
+        // Arrows: the system font has the glyphs
+        val gp = paint(r.height() * 0.85f, Typeface.DEFAULT_BOLD).apply { textAlign = Paint.Align.CENTER }
         val fm = gp.fontMetrics
         c.drawText(glyph(s), r.centerX(), r.centerY() - (fm.ascent + fm.descent) / 2, gp)
     }
@@ -456,14 +475,31 @@ object NavHud {
                 strokeCap = Paint.Cap.ROUND
                 strokeJoin = Paint.Join.ROUND
             }
+        val app = Overlay.app
         // Dim first, so recommended arrows are drawn on top
         for (pass in 0..1) {
             for (shape in 1..9) {
                 if (lane and (1 shl shape) == 0) continue
                 val on = hl and (1 shl shape) != 0
                 if (on != (pass == 1)) continue
-                p.color = if (on) Color.WHITE else Color.argb(110, 255, 255, 255)
-                c.drawPath(arrow(r, shape), p)
+                val color = if (on) Color.WHITE else Color.argb(110, 255, 255, 255)
+                // Google Maps' lane icon if available, else a drawn arrow
+                val g = GoogleFonts.laneName(shape)
+                val icon = if (app != null && g != null) GoogleFonts.icon(app, g.first) else null
+                if (icon != null && g != null) {
+                    icon.setTint(color)
+                    val side = minOf(r.width(), r.height())
+                    val l = r.centerX() - side / 2
+                    val t = r.centerY() - side / 2
+                    icon.setBounds(l.toInt(), t.toInt(), (l + side).toInt(), (t + side).toInt())
+                    c.save()
+                    if (g.second) c.scale(-1f, 1f, r.centerX(), r.centerY())
+                    icon.draw(c)
+                    c.restore()
+                } else {
+                    p.color = color
+                    c.drawPath(arrow(r, shape), p)
+                }
             }
         }
     }

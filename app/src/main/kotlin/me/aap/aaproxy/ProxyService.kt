@@ -309,6 +309,8 @@ class ProxyService : Service() {
         prefs: Prefs,
     ): String? =
         try {
+            // Read once here, not on the main thread at the first hint
+            if (prefs.navHud) GoogleFonts.get(this, "")
             live = true
             status("Running")
             handler.removeCallbacks(stopSoon)

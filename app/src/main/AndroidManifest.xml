@@ -36,6 +36,8 @@
 
 	<queries>
 		<package android:name="com.google.android.projection.gearhead" />
+		<!-- NavHud reads Google Sans from the installed Google Maps (GoogleFonts) -->
+		<package android:name="com.google.android.apps.maps" />
 		<intent>
 			<action android:name="me.aap.aaproxy.action.STARTED" />
 		</intent>
