@@ -46,6 +46,8 @@ pub struct Patcher {
     sensor: Option<u8>,
     /// The HUD navigation channel declared to the phone.
     nav: Option<u8>,
+    /// The car's last night mode report (`SENSOR_NIGHT_MODE`), for the HUD's colors.
+    night: Option<bool>,
 }
 
 impl Patcher {
@@ -54,11 +56,16 @@ impl Patcher {
             opts,
             sensor: None,
             nav: None,
+            night: None,
         }
     }
 
     pub fn nav(&self) -> Option<u8> {
         self.nav
+    }
+
+    pub fn night(&self) -> Option<bool> {
+        self.night
     }
 
     /// True if car->phone messages on `channel` may be patched, so the relay must deliver them reassembled.
@@ -86,11 +93,32 @@ impl Patcher {
                     let changed = patch_sdr(opts, sensor, sdr);
                     if opts.nav_hud {
                         *nav = crate::nav::declare(sdr);
+                        // The HUD follows the car's night mode: sensor batches must be seen
+                        if sensor.is_none() {
+                            *sensor = sdr
+                                .services
+                                .iter()
+                                .find(|s| s.sensor_source_service.is_some())
+                                .and_then(|s| u8::try_from(s.id()).ok());
+                        }
                     }
                     changed | nav.is_some()
                 })
             }
-            ch if ch != 0 && id == SENSOR_MESSAGE_BATCH as u16 => apply(msg, patch_batch),
+            ch if ch != 0 && id == SENSOR_MESSAGE_BATCH as u16 => {
+                if self.opts.nav_hud {
+                    if let Ok(b) = SensorBatch::parse_from_bytes(&msg[2..]) {
+                        if let Some(n) = b.night_mode_data.last() {
+                            self.night = Some(n.night_mode());
+                        }
+                    }
+                }
+                if self.opts.video_in_motion {
+                    apply(msg, patch_batch)
+                } else {
+                    Ok(false)
+                }
+            }
             _ => Ok(false),
         }
     }
@@ -541,6 +569,27 @@ mod tests {
         }
         assert_eq!(sensor_types(&r).len(), 3);
         assert_eq!(r.make(), "Car");
+    }
+
+    #[test]
+    fn night_mode_tracked_for_the_hud() {
+        let mut p = Patcher::new(Opts {
+            nav_hud: true,
+            ..Opts::default()
+        });
+        let mut m = sdr();
+        p.car_to_phone(0, &mut m).unwrap();
+        assert!(p.wants(SENSOR_CH));
+        let mut b = SensorBatch::new();
+        let mut n = NightModeData::new();
+        n.set_night_mode(true);
+        b.night_mode_data.push(n);
+        let mut m = frame(SENSOR_MESSAGE_BATCH as u16, &b);
+        let orig = m.clone();
+        // Seen, not patched: video in motion is off
+        assert!(!p.car_to_phone(SENSOR_CH, &mut m).unwrap());
+        assert_eq!(m, orig);
+        assert_eq!(p.night(), Some(true));
     }
 
     #[test]

@@ -256,6 +256,12 @@ class MainActivity : ComponentActivity() {
                         Toggle(stringResource(R.string.hud_eta_title), stringResource(R.string.hud_eta_desc), prefs::navHudEta) {
                             NavHud.refresh()
                         }
+                        Toggle(stringResource(R.string.hud_bar), stringResource(R.string.hud_bar_desc), prefs::navHudBar) {
+                            NavHud.refresh()
+                        }
+                        Toggle(stringResource(R.string.hud_green), stringResource(R.string.hud_green_desc), prefs::navHudGreen) {
+                            NavHud.refresh()
+                        }
                         Toggle(stringResource(R.string.hud_keep), stringResource(R.string.hud_keep_desc), prefs::navHudKeep) {
                             NavHud.refresh()
                         }

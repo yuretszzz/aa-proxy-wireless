@@ -496,6 +496,7 @@ pub async fn run(
             .map_err(|e| format!("car: {e}"))?;
             // Known once the car's ServiceDiscoveryResponse has passed, before the phone opens channels.
             nav.set_channel(rw.patcher.nav());
+            nav.set_night(rw.patcher.night());
             let p = pump(&mut phone, &mut car, None, &mut ov, &mut nav, &mut plain, diag)
                 .map_err(|e| format!("phone: {e}"))?;
             if let Some(s) = nav.take_change() {

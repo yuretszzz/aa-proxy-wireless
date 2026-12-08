@@ -64,6 +64,7 @@ object NavHud {
         val then: Int,
         val thenExit: Int,
         val lanes: IntArray,
+        val night: Boolean,
         // When this state arrived, for an arrival time computed from arrivalSeconds
         val at: Long = System.currentTimeMillis(),
     )
@@ -93,8 +94,9 @@ object NavHud {
         then: Int,
         thenExit: Int,
         lanes: IntArray,
+        night: Boolean,
     ) {
-        val s = State(active, maneuver, exit, road, meters, seconds, value, unit, image, arrivalSeconds, eta, then, thenExit, lanes)
+        val s = State(active, maneuver, exit, road, meters, seconds, value, unit, image, arrivalSeconds, eta, then, thenExit, lanes, night)
         main.post {
             state = s
             refresh()
@@ -129,13 +131,18 @@ object NavHud {
         }
         val street = prefs.navHudStreet
         val eta = if (prefs.navHudEta) eta(app, s) else ""
-        val k = "${s.maneuver}|${s.exit}|${s.value}|${s.unit}|${s.meters}|${if (street) s.road else ""}|$eta|${s.then}|${s.thenExit}|${s.lanes.contentToString()}|${s.image.size}"
+        val k = "${s.maneuver}|${s.exit}|${s.value}|${s.unit}|${s.meters}|${if (street) s.road else ""}|$eta|${s.then}|${s.thenExit}|${s.lanes.contentToString()}|${s.image.size}|${prefs.navHudBar}|${prefs.navHudGreen}|${s.night}"
         // Unchanged picture: keep it (its countdown restarts only on a change)
         if (k == key && Overlay.image === shown && shown != null) {
             main.postDelayed(keepAlive, KEEP_ALIVE_MS)
             return
         }
-        val b = render(app, s, street, eta) ?: return hide()
+        val green = prefs.navHudGreen
+        // Colored like Google Maps: green by day, teal when the car reports night
+        card = if (!green) GREY else if (s.night) TEAL else GREEN
+        chipColor = if (!green) GREEN else if (s.night) TEAL_CHIP else GREEN_CHIP
+        secondary = if (!green) SECONDARY else if (s.night) SECONDARY_ON_TEAL else SECONDARY_ON_GREEN
+        val b = render(app, s, street, eta, prefs.navHudBar) ?: return hide()
         key = k
         shown = Overlay.show(b, 0f, 0f, TIMEOUT_MS)
         // An unchanged hint (e.g. standing at a light) must outlive the overlay's timeout too
@@ -222,73 +229,138 @@ object NavHud {
         return ctx.getString(res, v)
     }
 
-    /**
-     * A narrow card at the left edge, nearest the driver, in tiers: turn + distance, "then", lanes, street (up to two lines),
-     * arrival time. Width is bounded so it never runs across the screen.
-     */
+    // Google Maps in Android Auto, sampled from its screens (2026-12): by day a near-black green card #011B17 with a
+    // teal "then" chip #0E574E, at night a teal card #0A786E. Or a neutral dark grey card.
+    private val GREEN = Color.argb(185, 1, 27, 23)
+    private val GREEN_CHIP = Color.argb(215, 14, 87, 78)
+    private val TEAL = Color.argb(185, 10, 120, 110)
+    private val TEAL_CHIP = Color.argb(215, 6, 84, 77)
+    private val SECONDARY_ON_TEAL = Color.rgb(200, 232, 228)
+    private val GREY = Color.argb(165, 32, 33, 36)
+    private val SECONDARY = Color.rgb(189, 193, 198)
+    private val SECONDARY_ON_GREEN = Color.rgb(178, 214, 206)
+
+    // Set per render from Prefs.navHudGreen
+    private var card = GREEN
+    private var chipColor = GREEN_CHIP
+    private var secondary = SECONDARY_ON_GREEN
+    private val bold: Typeface = Typeface.DEFAULT_BOLD
+    private val medium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    private val regular: Typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+
+    private fun paint(
+        size: Float,
+        face: Typeface,
+        color: Int = Color.WHITE,
+    ) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = size
+        typeface = face
+        this.color = color
+    }
+
+    private fun fill(color: Int) = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color }
+
+    /** The turn: the phone's image if any, else a glyph, centered in [r]. */
+    private fun drawTurn(
+        c: Canvas,
+        s: State,
+        r: RectF,
+    ) {
+        val img = turnImage(s)
+        if (img != null) {
+            c.drawBitmap(img, null, r, Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
+            return
+        }
+        val gp = paint(r.height() * 0.85f, bold).apply { textAlign = Paint.Align.CENTER }
+        val fm = gp.fontMetrics
+        c.drawText(glyph(s), r.centerX(), r.centerY() - (fm.ascent + fm.descent) / 2, gp)
+    }
+
+    /** Text whose vertical center is at [cy]. */
+    private fun Canvas.drawCentered(
+        t: String,
+        x: Float,
+        cy: Float,
+        p: Paint,
+    ) {
+        val fm = p.fontMetrics
+        drawText(t, x, cy - (fm.ascent + fm.descent) / 2, p)
+    }
+
     private fun render(
         ctx: Context,
         s: State,
         street: Boolean,
         eta: String,
+        bar: Boolean,
     ): Bitmap? {
         // Car video geometry from Overlay.screen; before it is known, a 720p guess
         val viewH = Overlay.viewHeight.takeIf { it > 0 } ?: 720
+        val viewW = Overlay.viewWidth.takeIf { it > 0 } ?: 1280
+        val dist = distance(ctx, s)
+        val then = if (s.then > 0) ctx.getString(R.string.hud_then, glyph(s.then, s.thenExit)) else ""
+        val road = if (street) s.road.trim() else ""
+        val lanes = s.lanes.filter { it and 0xffff != 0 }
+        return if (bar) {
+            renderBar(viewW, viewH, s, dist, then, road, eta, lanes)
+        } else {
+            renderColumn(viewH, s, dist, then, road, eta, lanes)
+        }
+    }
+
+    /**
+     * A narrow card at the left edge, nearest the driver, in tiers: turn + distance, lanes, street (up to two lines),
+     * arrival time; the "then" chip below it, as in Google Maps.
+     */
+    private fun renderColumn(
+        viewH: Int,
+        s: State,
+        dist: String,
+        then: String,
+        road: String,
+        eta: String,
+        lanes: List<Int>,
+    ): Bitmap {
         val u = (viewH * 0.16f).coerceIn(64f, 260f) // the turn row's height
         val pad = u * 0.12f
         val margin = u * 0.15f
         val maxW = u * 2.6f
-        val big =
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE
-                textSize = u * 0.42f
-                typeface = Typeface.DEFAULT_BOLD
-            }
-        val small =
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(230, 255, 255, 255)
-                textSize = u * 0.22f
-            }
+        val big = paint(u * 0.42f, bold)
+        val roadP = paint(u * 0.22f, medium)
+        val etaP = paint(u * 0.2f, regular, secondary)
+        val chipP = paint(u * 0.22f, medium)
         val icon = u - 2 * pad
-        val dist = distance(ctx, s)
-        val then = if (s.then > 0) ctx.getString(R.string.hud_then, glyph(s.then, s.thenExit)) else ""
-        val roadLines = if (street) wrap(s.road.trim(), small, maxW - 2 * pad, 2) else emptyList()
-        val lanes = s.lanes.filter { it and 0xffff != 0 }
+        val roadLines = wrap(road, roadP, maxW - 2 * pad, 2)
         val laneH = u * 0.38f
-        val lineH = small.fontSpacing
-        val textRows = (if (then.isEmpty()) 0 else 1) + roadLines.size + (if (eta.isEmpty()) 0 else 1)
         val w =
             minOf(
                 maxW,
                 maxOf(
                     pad + icon + pad + big.measureText(dist) + pad,
                     lanes.size * laneH * 0.8f + 2 * pad,
-                    (listOf(then, eta) + roadLines).maxOfOrNull { small.measureText(it) + 2 * pad } ?: 0f,
+                    roadLines.maxOfOrNull { roadP.measureText(it) + 2 * pad } ?: 0f,
+                    if (eta.isEmpty()) 0f else etaP.measureText(eta) + 2 * pad,
                 ),
             )
-        val h = u + (if (lanes.isEmpty()) 0f else laneH + pad) + textRows * lineH + (if (textRows > 0) pad else 0f)
-        val bmp = Bitmap.createBitmap((margin + w).toInt() + 1, (margin + h).toInt() + 1, Bitmap.Config.ARGB_8888)
+        val textH = roadLines.size * roadP.fontSpacing + (if (eta.isEmpty()) 0f else etaP.fontSpacing)
+        val h = u + (if (lanes.isEmpty()) 0f else laneH + pad) + textH + (if (textH > 0) pad else 0f)
+        val chipH = if (then.isEmpty()) 0f else chipP.fontSpacing + pad
+        val chipW = if (then.isEmpty()) 0f else chipP.measureText(then) + 2 * pad
+        val bmp =
+            Bitmap.createBitmap(
+                (margin + maxOf(w, chipW)).toInt() + 1,
+                (margin + h + (if (chipH > 0) pad * 0.5f + chipH else 0f)).toInt() + 1,
+                Bitmap.Config.ARGB_8888,
+            )
         val c = Canvas(bmp)
         val box = RectF(margin, margin, margin + w, margin + h)
-        c.drawRoundRect(box, u * 0.18f, u * 0.18f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 0, 0, 0) })
+        val radius = u * 0.18f
+        c.drawRoundRect(box, radius, radius, fill(card))
 
         // Tier 1: the turn and its distance
-        val iconBox = RectF(box.left + pad, box.top + pad, box.left + pad + icon, box.top + pad + icon)
-        val img = turnImage(s)
-        if (img != null) {
-            c.drawBitmap(img, null, iconBox, Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
-        } else {
-            val gp =
-                Paint(big).apply {
-                    textSize = icon * 0.85f
-                    textAlign = Paint.Align.CENTER
-                }
-            val fm = gp.fontMetrics
-            c.drawText(glyph(s), iconBox.centerX(), iconBox.centerY() - (fm.ascent + fm.descent) / 2, gp)
-        }
-        val bfm = big.fontMetrics
-        val distX = iconBox.right + pad
-        c.drawText(ellipsize(dist, big, box.right - pad - distX), distX, box.top + u / 2 - (bfm.ascent + bfm.descent) / 2, big)
+        drawTurn(c, s, RectF(box.left + pad, box.top + pad, box.left + pad + icon, box.top + pad + icon))
+        val distX = box.left + pad + icon + pad
+        c.drawCentered(ellipsize(dist, big, box.right - pad - distX), distX, box.top + u / 2, big)
         var y = box.top + u
 
         // Tier 2: lanes, the recommended ones bright
@@ -302,12 +374,70 @@ object NavHud {
             y += laneH + pad
         }
 
-        // Tiers 3+: then, street, arrival
-        val sfm = small.fontMetrics
-        for (t in listOf(then) + roadLines + listOf(eta)) {
-            if (t.isEmpty()) continue
-            c.drawText(ellipsize(t, small, w - 2 * pad), box.left + pad, y - sfm.ascent, small)
-            y += lineH
+        // Tiers 3+: street, arrival
+        for (t in roadLines) {
+            c.drawText(t, box.left + pad, y - roadP.fontMetrics.ascent, roadP)
+            y += roadP.fontSpacing
+        }
+        if (eta.isNotEmpty()) c.drawText(ellipsize(eta, etaP, w - 2 * pad), box.left + pad, y - etaP.fontMetrics.ascent, etaP)
+
+        // The "then" chip under the card
+        if (then.isNotEmpty()) {
+            val chip = RectF(margin, box.bottom + pad * 0.5f, margin + chipW, box.bottom + pad * 0.5f + chipH)
+            c.drawRoundRect(chip, radius, radius, fill(chipColor))
+            c.drawCentered(then, chip.left + pad, chip.centerY(), chipP)
+        }
+        return bmp
+    }
+
+    /** A thin full-width strip at the top, like a status bar: turn, distance, lanes, then, street ... arrival. */
+    private fun renderBar(
+        viewW: Int,
+        viewH: Int,
+        s: State,
+        dist: String,
+        then: String,
+        road: String,
+        eta: String,
+        lanes: List<Int>,
+    ): Bitmap {
+        val hb = (viewH * 0.085f).coerceIn(40f, 140f)
+        val pad = hb * 0.22f
+        val bmp = Bitmap.createBitmap(viewW, hb.toInt() + 1, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        c.drawRect(0f, 0f, viewW.toFloat(), hb, fill(card))
+        val cy = hb / 2
+        val icon = hb * 0.8f
+        var x = pad
+        drawTurn(c, s, RectF(x, cy - icon / 2, x + icon, cy + icon / 2))
+        x += icon + pad
+        val big = paint(hb * 0.58f, bold)
+        c.drawCentered(dist, x, cy, big)
+        x += big.measureText(dist) + pad * 1.5f
+        if (lanes.isNotEmpty()) {
+            val laneH = hb * 0.78f
+            val lw = laneH * 0.8f
+            for (l in lanes) {
+                drawLane(c, RectF(x, cy - laneH / 2, x + lw, cy + laneH / 2), l)
+                x += lw
+            }
+            x += pad
+        }
+        if (then.isNotEmpty()) {
+            val chipP = paint(hb * 0.36f, medium)
+            val cw = chipP.measureText(then) + 2 * pad
+            val chip = RectF(x, cy - hb * 0.32f, x + cw, cy + hb * 0.32f)
+            c.drawRoundRect(chip, hb * 0.16f, hb * 0.16f, fill(chipColor))
+            c.drawCentered(then, x + pad, cy, chipP)
+            x += cw + pad * 1.5f
+        }
+        val etaP = paint(hb * 0.36f, regular, secondary)
+        val etaW = if (eta.isEmpty()) 0f else etaP.measureText(eta)
+        if (eta.isNotEmpty()) c.drawCentered(eta, viewW - pad - etaW, cy, etaP)
+        if (road.isNotEmpty()) {
+            val roadP = paint(hb * 0.38f, medium)
+            val room = viewW - pad - etaW - pad * 2 - x
+            if (room > hb) c.drawCentered(ellipsize(road, roadP, room), x, cy, roadP)
         }
         return bmp
     }

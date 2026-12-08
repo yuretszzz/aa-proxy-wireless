@@ -163,11 +163,12 @@ impl Codec for Jni {
                 s.then.into(),
                 s.then_exit.into(),
                 (&lanes).into(),
+                s.night.into(),
             ];
             env.call_static_method(
                 class,
                 jni_str!("nav"),
-                jni_sig!("(ZIILjava/lang/String;IILjava/lang/String;I[BILjava/lang/String;IILjava/lang/String;)V"),
+                jni_sig!("(ZIILjava/lang/String;IILjava/lang/String;I[BILjava/lang/String;IILjava/lang/String;Z)V"),
                 &args,
             )
             .map(drop)

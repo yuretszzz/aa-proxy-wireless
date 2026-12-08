@@ -48,13 +48,15 @@ pub struct NavState {
     /// Lanes of the next maneuver, left to right: `NavigationLane.LaneDirection.Shape` bits (1 << shape)
     /// in the low 16 bits, the highlighted (recommended) ones shifted by 16; empty if none.
     pub lanes: Vec<i32>,
+    /// The car reports night mode (darker HUD colors).
+    pub night: bool,
 }
 
 impl NavState {
     /// One log line, without the image bytes and the street name.
     pub fn summary(&self) -> String {
         format!(
-            "active={} maneuver={} exit={} meters={} seconds={} value={:?} unit={} image={}B arrival={}s eta={:?} then={} lanes={:x?} road={}ch",
+            "active={} maneuver={} exit={} meters={} seconds={} value={:?} unit={} image={}B arrival={}s eta={:?} then={} lanes={:x?} night={} road={}ch",
             self.active,
             self.maneuver,
             self.exit,
@@ -67,6 +69,7 @@ impl NavState {
             self.eta,
             self.then,
             self.lanes,
+            self.night,
             self.road.chars().count()
         )
     }
@@ -158,6 +161,15 @@ impl Nav {
         self.ch = ch;
     }
 
+    /// The car's night mode, from its sensor batches.
+    pub fn set_night(&mut self, night: Option<bool>) {
+        let n = night.unwrap_or(false);
+        if self.state.night != n {
+            self.state.night = n;
+            self.changed = true;
+        }
+    }
+
     /// The state to hand to the app, once per change.
     pub fn take_change(&mut self) -> Option<&NavState> {
         std::mem::take(&mut self.changed).then_some(&self.state)
@@ -200,14 +212,20 @@ impl Nav {
             x if x == INSTRUMENT_CLUSTER_START as u16 => info!("nav: HUD start"),
             x if x == INSTRUMENT_CLUSTER_STOP as u16 => {
                 info!("nav: HUD stop");
-                *s = NavState::default();
+                *s = NavState {
+                    night: s.night,
+                    ..NavState::default()
+                };
             }
             x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATUS as u16 => {
                 if let Ok(m) = NavigationStatus::parse_from_bytes(body) {
                     s.active = m.status() == NavigationStatusEnum::ACTIVE
                         || m.status() == NavigationStatusEnum::REROUTING;
                     if !s.active {
-                        *s = NavState::default();
+                        *s = NavState {
+                            night: s.night,
+                            ..NavState::default()
+                        };
                     }
                 }
             }

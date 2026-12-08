@@ -180,6 +180,11 @@ object Overlay {
     var viewHeight = 0
         private set
 
+    /** Width of the visible area of the car's video in pixels; 0 until known. */
+    @Volatile
+    var viewWidth = 0
+        private set
+
     @Suppress("unused") // JNI upcall
     @JvmStatic
     fun nav(
@@ -197,6 +202,7 @@ object Overlay {
         then: Int,
         thenExit: Int,
         lanes: String,
+        night: Boolean,
     ) = NavHud.update(
         active,
         maneuver,
@@ -212,6 +218,7 @@ object Overlay {
         then,
         thenExit,
         lanes.split(',').mapNotNull { it.toIntOrNull(16) }.toIntArray(),
+        night,
     )
 
     @Suppress("unused") // JNI upcall
@@ -227,6 +234,7 @@ object Overlay {
     ) {
         Log.i(TAG, "Screen ${width}x$height, view $vx,$vy ${vw}x$vh, dpi $dpi")
         viewHeight = vh
+        viewWidth = vw
         app?.let {
             broadcast(
                 it,
