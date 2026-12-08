@@ -29,6 +29,7 @@ import java.io.Closeable
 import java.io.IOException
 import java.net.ConnectException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -48,6 +49,10 @@ class ProxyService : Service() {
 
         // Notification action: show or hide the navigation hints over the video (NavHud)
         private const val ACTION_HUD = "me.aap.aaproxy.HUD"
+
+        // One session against a test head unit at host:port (EXTRA_TARGET), skipping Bluetooth and Wi-Fi
+        private const val ACTION_TEST = "me.aap.aaproxy.TEST"
+        private const val EXTRA_TARGET = "target"
         private val _status = MutableStateFlow("Stopped")
         private val _running = MutableStateFlow(false)
         private var session: Thread? = null
@@ -56,6 +61,16 @@ class ProxyService : Service() {
 
         fun start(ctx: Context) {
             ctx.startForegroundService(Intent(ctx, ProxyService::class.java))
+        }
+
+        /** A test session: the desktop head unit emulator reached through `adb reverse` (see CLAUDE.md). */
+        fun startTest(
+            ctx: Context,
+            target: String,
+        ) {
+            ctx.startForegroundService(
+                Intent(ctx, ProxyService::class.java).setAction(ACTION_TEST).putExtra(EXTRA_TARGET, target),
+            )
         }
 
         // Car went away: debounced stop (see ACTION_ABSENT in onStartCommand), not an immediate teardown.
@@ -69,6 +84,9 @@ class ProxyService : Service() {
     }
 
     private var own: Thread? = null
+
+    // host:port of a test head unit for this instance's session; null for the car
+    @Volatile private var test: String? = null
 
     // Session thread only: the bootstrap kept open across a car-requested restart
     private var boot: CarBootstrap? = null
@@ -136,6 +154,7 @@ class ProxyService : Service() {
         linkUp = SystemClock.elapsedRealtime()
         handler.removeCallbacks(stopSoon)
         if (own?.isAlive != true) {
+            test = if (intent?.action == ACTION_TEST) intent.getStringExtra(EXTRA_TARGET) else null
             synchronized(ProxyService) {
                 val prev = session
                 _running.value = true
@@ -230,6 +249,7 @@ class ProxyService : Service() {
     @SuppressLint("WakelockTimeout")
     private fun session() {
         val prefs = Prefs(this)
+        test?.let { return testSession(prefs, it) }
         val mac = prefs.carAddress ?: return status("Error: no car selected")
         if (carAssociation(mac) == null) return status("Error: enable auto-start for the car first")
         if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
@@ -258,26 +278,7 @@ class ProxyService : Service() {
                         if (attempt++ == ATTEMPTS || stop.await(5, TimeUnit.SECONDS)) return
                         continue
                     }
-                val err =
-                    try {
-                        live = true
-                        status("Running")
-                        handler.removeCallbacks(stopSoon)
-                        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-                        val phoneFd = ParcelFileDescriptor.fromSocket(phone).detachFd()
-                        val carFd =
-                            try {
-                                ParcelFileDescriptor.fromSocket(car).detachFd()
-                            } catch (e: Throwable) {
-                                ParcelFileDescriptor.adoptFd(phoneFd).close()
-                                throw e
-                            }
-                        Native.run(phoneFd, carFd, certs.path, prefs.dpi, prefs.flags, if (Diag.on) 1 else 0)
-                    } finally {
-                        live = false
-                        handler.post(NavHud::reset)
-                        closeAll(boot, wifi)
-                    }
+                val err = relay(phone, car, certs, prefs)
                 // A used-up server accepts but never answers
                 val stale =
                     err != null && (
@@ -297,6 +298,67 @@ class ProxyService : Service() {
             }
         } finally {
             if (wake.isHeld) wake.release()
+        }
+    }
+
+    /** Relays one session between Android Auto and the car until it ends; the error text, or null. */
+    private fun relay(
+        phone: Socket,
+        car: Socket,
+        certs: java.io.File,
+        prefs: Prefs,
+    ): String? =
+        try {
+            live = true
+            status("Running")
+            handler.removeCallbacks(stopSoon)
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+            val phoneFd = ParcelFileDescriptor.fromSocket(phone).detachFd()
+            val carFd =
+                try {
+                    ParcelFileDescriptor.fromSocket(car).detachFd()
+                } catch (e: Throwable) {
+                    ParcelFileDescriptor.adoptFd(phoneFd).close()
+                    throw e
+                }
+            Native.run(phoneFd, carFd, certs.path, prefs.dpi, prefs.flags, if (Diag.on) 1 else 0)
+        } finally {
+            live = false
+            handler.post(NavHud::reset)
+            closeAll(boot, wifi)
+        }
+
+    /** One session against a test head unit (no Bluetooth, no car Wi-Fi), e.g. the emulator through `adb reverse`. */
+    private fun testSession(
+        prefs: Prefs,
+        target: String,
+    ) {
+        val host = target.substringBeforeLast(':', "").ifEmpty { "127.0.0.1" }
+        val port = target.substringAfterLast(':').toIntOrNull() ?: return status("Error: test head unit must be host:port")
+        val certs = installCerts()
+        status("Test: connecting to $host:$port")
+        val car =
+            try {
+                track(Socket().apply { tcpNoDelay = true }).apply { connect(InetSocketAddress(host, port), 5_000) }
+            } catch (e: IOException) {
+                closeAll()
+                return status("Error: test head unit: ${e.message}")
+            }
+        val phone = try { headUnitServer() } catch (e: IOException) { closeAll(); return }
+        val err = relay(phone, car, certs, prefs)
+        status(err?.let { "Error: $it" } ?: "Stopped")
+    }
+
+    /** Connects to Android Auto's head unit server, waiting for it; exactly once per session. */
+    private fun headUnitServer(): Socket {
+        status("Waiting for Android Auto head unit server")
+        // Each accepted connection consumes the server's single session
+        while (true) {
+            try {
+                return track(Socket(InetAddress.getLoopbackAddress(), 5277).apply { tcpNoDelay = true })
+            } catch (_: ConnectException) {
+                if (stop.await(1, TimeUnit.SECONDS)) throw IOException("Stopped")
+            }
         }
     }
 
@@ -339,14 +401,7 @@ class ProxyService : Service() {
             car = new.connectTcp(net, ep.ip, ep.port)
         }
         track(car)
-        status("Waiting for Android Auto head unit server")
-        // Last step and exactly once: each accepted connection consumes the server's single session
-        while (true) {
-            try {
-                return track(Socket(InetAddress.getLoopbackAddress(), 5277).apply { tcpNoDelay = true }) to car
-            } catch (_: ConnectException) {
-                if (stop.await(1, TimeUnit.SECONDS)) throw IOException("Stopped")
-            }
-        }
+        // Last step: each accepted connection consumes the server's single session
+        return headUnitServer() to car
     }
 }

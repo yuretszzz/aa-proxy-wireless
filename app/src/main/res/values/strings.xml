@@ -40,6 +40,11 @@
 	<string name="dev_desc">Enables the Android Auto capabilities for testing and development.</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
 
+	<string name="test_hu">Test head unit (host:port)</string>
+	<string name="test_hu_desc">For development: one session against a head unit emulator instead of the car, without Bluetooth and Wi-Fi. With the desktop head unit: adb reverse tcp:5000 tcp:5000 and a relay between ports 5000 and 5277 on the computer.</string>
+	<string name="test_start">Start test session</string>
+	<string name="test_stop">Stop</string>
+
 	<string name="hud">Navigation hints over video</string>
 	<string name="hud_desc">Shows the next turn and its distance in the top left corner of the car screen, e.g. over a full-screen video. The proxy tells Android Auto the car has an instrument cluster, so navigation apps send turn-by-turn data to it. While a hint is shown, the phone re-encodes the video, which costs battery and adds some delay.</string>
 	<string name="hud_show">Show hints</string>
