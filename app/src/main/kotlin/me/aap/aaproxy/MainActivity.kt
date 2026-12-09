@@ -84,13 +84,19 @@ class MainActivity : ComponentActivity() {
         runCatching { startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
     }
 
-    /** Opens the phone's Android Auto settings; on a phone, launching the app shows exactly that screen. */
+    /** Opens Android Auto's own settings screen (its exported DefaultSettingsActivity), not the app-info page. */
     private fun openAndroidAutoSettings() {
         val aa = "com.google.android.projection.gearhead"
-        val i = packageManager.getLaunchIntentForPackage(aa)
-            ?: Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                .setData(android.net.Uri.parse("package:$aa"))
-        runCatching { startActivity(i) }
+        val settings =
+            Intent("$aa.SETTINGS").setPackage(aa).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { startActivity(settings) }.isSuccess) return
+        // Fallback: app info page
+        runCatching {
+            startActivity(
+                Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(android.net.Uri.parse("package:$aa")),
+            )
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -232,13 +238,7 @@ class MainActivity : ComponentActivity() {
                     )
                     Toggle(stringResource(R.string.no_tap), stringResource(R.string.no_tap_desc), prefs::noTapRestriction)
                     Toggle(stringResource(R.string.video), stringResource(R.string.video_desc), prefs::videoInMotion)
-                    var dev by remember { mutableStateOf(prefs.developerMode) }
-                    Toggle(stringResource(R.string.dev), stringResource(R.string.dev_desc), prefs::developerMode) {
-                        dev = prefs.developerMode
-                    }
-                    if (dev) {
-                        Toggle(stringResource(R.string.dev_emu), stringResource(R.string.dev_emu_desc), prefs::devEmulator)
-                    }
+                    Toggle(stringResource(R.string.dev), stringResource(R.string.dev_desc), prefs::developerMode)
                     Hint(stringResource(R.string.changes_hint))
                 }
 

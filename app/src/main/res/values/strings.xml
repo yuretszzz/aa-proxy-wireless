@@ -37,8 +37,6 @@
 	<string name="video">Video in motion</string>
 	<string name="video_desc">Hides the car\'s motion sensors from Android Auto, so video can play on the car screen while driving. This is a safety risk: watching video while driving is dangerous and may be illegal. The driver is solely responsible.</string>
 	<string name="dev">Developer mode</string>
-	<string name="dev_emu">Present as Emulator</string>
-	<string name="dev_emu_desc">Developer mode makes Android Auto see the car as its Desktop Head Unit, which also pulls it into emulator-only code that can crash on the next connect after the car is turned off. This presents it as \"Emulator\" instead, which may avoid the crash while still unlocking apps. If your non-Play apps stop working, turn it off.</string>
 	<string name="dev_desc">Enables the Android Auto capabilities for testing and development.</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
 

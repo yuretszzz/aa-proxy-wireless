@@ -5,7 +5,7 @@
 
 use crate::frame::{Header, FIRST, LAST, MASK};
 use crate::protos::navigation_status::NavigationStatusEnum;
-use crate::protos::navigation_status_service::{ImageOptions, InstrumentClusterType};
+use crate::protos::navigation_status_service::InstrumentClusterType;
 use crate::protos::ControlMessageType::*;
 use crate::protos::NavigationStatusMessageId::*;
 use crate::protos::*;
@@ -13,8 +13,6 @@ use log::{info, warn};
 use protobuf::{Enum, Message};
 
 /// Square turn image the phone renders for the HUD.
-const IMAGE_SIDE: i32 = 256;
-const IMAGE_DEPTH: i32 = 32;
 const MIN_INTERVAL_MS: i32 = 500;
 const MAX_MSG: usize = 1 << 20;
 
@@ -91,11 +89,9 @@ pub fn declare(sdr: &mut ServiceDiscoveryResponse) -> Option<u8> {
     s.set_id(ch.into());
     let n = s.navigation_status_service.mut_or_insert_default();
     n.set_minimum_interval_ms(MIN_INTERVAL_MS);
-    n.set_type(InstrumentClusterType::IMAGE);
-    let i: &mut ImageOptions = n.image_options.mut_or_insert_default();
-    i.set_width(IMAGE_SIDE);
-    i.set_height(IMAGE_SIDE);
-    i.set_colour_depth_bits(IMAGE_DEPTH);
+    // ENUM, not IMAGE: ask Maps for structured turn-by-turn (maneuver type, lanes, the next step) instead of a rendered
+    // image. We draw the icons ourselves from the maneuver type, and IMAGE gave only one step without lanes.
+    n.set_type(InstrumentClusterType::ENUM);
     sdr.services.push(s);
     info!("nav: HUD navigation channel {ch} declared to the phone");
     Some(ch)
@@ -369,8 +365,7 @@ mod tests {
             .navigation_status_service
             .as_ref()
             .unwrap();
-        assert_eq!(n.type_(), InstrumentClusterType::IMAGE);
-        assert_eq!(n.image_options.width(), IMAGE_SIDE);
+        assert_eq!(n.type_(), InstrumentClusterType::ENUM);
         // The car's own (or an already added) service: left alone
         assert_eq!(declare(&mut sdr), None);
         assert_eq!(sdr.services.len(), 4);

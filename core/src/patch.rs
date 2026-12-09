@@ -13,14 +13,11 @@ pub const FLAG_NO_TAP_RESTRICTION: i32 = 1;
 pub const FLAG_VIDEO_IN_MOTION: i32 = 2;
 pub const FLAG_DEVELOPER_MODE: i32 = 4;
 pub const FLAG_NAV_HUD: i32 = 8;
-/// With developer mode: present as "Google/Emulator" instead of "Google/Desktop Head Unit" (avoids AA's crashy DHU paths).
-pub const FLAG_DEV_EMULATOR: i32 = 16;
 /// Tell the phone the head unit speaks protocol 1.7, so Google Maps sends the rich nav data (ETA, lanes, next turn).
 pub const FLAG_PROTO_17: i32 = 32;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
-const EMU_MODEL: &str = "Emulator";
 const RAW_GPS_ONLY: u32 = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,8 +26,6 @@ pub struct Opts {
     pub no_tap_restriction: bool,
     pub video_in_motion: bool,
     pub developer_mode: bool,
-    /// With developer mode: use model "Emulator" instead of "Desktop Head Unit".
-    pub dev_emulator: bool,
     /// Rewrite the car's VersionRequest to 1.7 towards the phone (experimental).
     pub proto_17: bool,
     /// Declare a navigation status channel to the phone for the HUD (`nav`).
@@ -45,7 +40,6 @@ impl Opts {
             no_tap_restriction: flags & FLAG_NO_TAP_RESTRICTION != 0,
             video_in_motion: flags & FLAG_VIDEO_IN_MOTION != 0,
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
-            dev_emulator: flags & FLAG_DEV_EMULATOR != 0,
             proto_17: flags & FLAG_PROTO_17 != 0,
             nav_hud: flags & FLAG_NAV_HUD != 0,
         }
@@ -64,8 +58,6 @@ pub struct Patcher {
     /// Last speed written to the log, to avoid spamming on every batch.
     speed_logged: i32,
     diag: bool,
-    /// The car's guidance audio channels (where the phone streams voice prompts); for the guidance detector.
-    guidance: Vec<u8>,
 }
 
 impl Patcher {
@@ -78,7 +70,6 @@ impl Patcher {
             speed: None,
             speed_logged: i32::MIN,
             diag: false,
-            guidance: Vec::new(),
         }
     }
 
@@ -89,11 +80,6 @@ impl Patcher {
     /// The car's last known speed in m/s, if it reports SENSOR_SPEED.
     pub fn speed(&self) -> Option<f32> {
         self.speed.map(|e3| e3 as f32 / 1000.0)
-    }
-
-    /// The car's guidance audio channels, known after its service discovery.
-    pub fn guidance(&self) -> &[u8] {
-        &self.guidance
     }
 
     /// Whether to tell the phone the head unit is protocol 1.7.
@@ -135,28 +121,9 @@ impl Patcher {
         let id = u16::from_be_bytes(id);
         match channel {
             0 if id == MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 => {
-                let (opts, sensor, nav, guidance, diag) = (
-                    self.opts,
-                    &mut self.sensor,
-                    &mut self.nav,
-                    &mut self.guidance,
-                    self.diag,
-                );
+                let (opts, sensor, nav) = (self.opts, &mut self.sensor, &mut self.nav);
                 apply(msg, |sdr: &mut ServiceDiscoveryResponse| {
                     let changed = patch_sdr(opts, sensor, sdr);
-                    if opts.nav_hud || diag {
-                        // Guidance audio channels: the phone streams Google Maps' voice prompts here
-                        *guidance = sdr
-                            .services
-                            .iter()
-                            .filter(|s| {
-                                s.media_sink_service.as_ref().is_some_and(|m| {
-                                    m.audio_type() == AudioStreamType::AUDIO_STREAM_GUIDANCE
-                                })
-                            })
-                            .filter_map(|s| u8::try_from(s.id()).ok())
-                            .collect();
-                    }
                     if opts.nav_hud {
                         *nav = crate::nav::declare(sdr);
                         // The HUD follows the car's night mode: sensor batches must be seen
@@ -448,19 +415,18 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
     }
 
     if o.developer_mode {
-        let model = if o.dev_emulator { EMU_MODEL } else { DHU_MODEL };
         let mut dev = put(&mut sdr.make, DHU_MAKE.into())
-            | put(&mut sdr.model, model.into())
+            | put(&mut sdr.model, DHU_MODEL.into())
             | put(&mut sdr.head_unit_make, DHU_MAKE.into())
-            | put(&mut sdr.head_unit_model, model.into());
+            | put(&mut sdr.head_unit_model, DHU_MODEL.into());
         if let Some(i) = sdr.headunit_info.as_mut() {
             dev |= put(&mut i.make, DHU_MAKE.into())
-                | put(&mut i.model, model.into())
+                | put(&mut i.model, DHU_MODEL.into())
                 | put(&mut i.head_unit_make, DHU_MAKE.into())
-                | put(&mut i.head_unit_model, model.into());
+                | put(&mut i.head_unit_model, DHU_MODEL.into());
         }
         if dev {
-            info!("patch: developer mode (make/model = {DHU_MAKE}/{model})");
+            info!("patch: developer mode (make/model = {DHU_MAKE}/{DHU_MODEL})");
             changed = true;
         }
     }
@@ -679,7 +645,6 @@ mod tests {
                 ..Default::default()
             }
         );
-        assert!(Opts::from_flags(0, FLAG_DEV_EMULATOR).dev_emulator);
         assert!(Opts::from_flags(0, FLAG_PROTO_17).proto_17);
     }
 
@@ -793,17 +758,6 @@ mod tests {
             (DHU_MAKE, DHU_MODEL, DHU_MAKE, DHU_MODEL)
         );
         assert_eq!(sensor_types(&r).len(), 3);
-    }
-
-    #[test]
-    fn developer_mode_emulator() {
-        let (_, r) = run(Opts {
-            developer_mode: true,
-            dev_emulator: true,
-            ..Default::default()
-        });
-        assert_eq!((r.make(), r.model()), (DHU_MAKE, EMU_MODEL));
-        assert_eq!(r.headunit_info.model(), EMU_MODEL);
     }
 
     #[test]
