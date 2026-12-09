@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -171,7 +172,7 @@ fun Toggle(
     }
 }
 
-/** A 0..100 % setting in 5 % steps, applied while sliding. */
+/** A 0..100 % setting: the slider for coarse moves, the - and + buttons for 1 % steps; applied at once. */
 @Composable
 fun Percent(
     title: String,
@@ -180,22 +181,22 @@ fun Percent(
     onChange: () -> Unit = {},
 ) {
     var v by remember { mutableIntStateOf(pref.get()) }
+    val set = { n: Int ->
+        val c = n.coerceIn(0, 100)
+        if (c != v) {
+            v = c
+            pref.set(c)
+            onChange()
+        }
+    }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text("$title: $v%", style = MaterialTheme.typography.bodyLarge)
         Hint(desc)
-        Slider(
-            v.toFloat(),
-            {
-                val n = it.roundToInt()
-                if (n != v) {
-                    v = n
-                    pref.set(n)
-                    onChange()
-                }
-            },
-            valueRange = 0f..100f,
-            steps = 19,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedIconButton({ set(v - 1) }, enabled = v > 0) { Text("−", style = MaterialTheme.typography.titleLarge) }
+            Slider(v.toFloat(), { set(it.roundToInt()) }, Modifier.weight(1f), valueRange = 0f..100f, steps = 99)
+            OutlinedIconButton({ set(v + 1) }, enabled = v < 100) { Text("+", style = MaterialTheme.typography.titleLarge) }
+        }
     }
 }
 
