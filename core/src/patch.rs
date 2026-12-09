@@ -15,6 +15,9 @@ pub const FLAG_DEVELOPER_MODE: i32 = 4;
 pub const FLAG_NAV_HUD: i32 = 8;
 /// Tell the phone the head unit speaks protocol 1.7, so Google Maps sends the rich nav data (ETA, lanes, next turn).
 pub const FLAG_PROTO_17: i32 = 32;
+/// When the car vanishes, press its Navigation key before the goodbye: Android Auto leaves a full-screen app (Fermata's
+/// companion display) for the map, so its next session does not crash on that display's dead client.
+pub const FLAG_LEAVE_TO_MAP: i32 = 64;
 /// Test sessions only: bits 8..11 pick an identity preset ([`PRESETS`]) the head unit is presented as, to find which fields
 /// make Android Auto take its developer head unit paths (the reconnect crash).
 pub const IDENTITY_SHIFT: i32 = 8;
@@ -35,6 +38,8 @@ pub struct Opts {
     pub nav_hud: bool,
     /// Identity preset (index into [`PRESETS`], 0 = as is); applied after developer mode.
     pub identity: u8,
+    /// Declare the Navigation key, to press it when the car vanishes ([`FLAG_LEAVE_TO_MAP`]).
+    pub leave_to_map: bool,
 }
 
 impl Opts {
@@ -48,6 +53,7 @@ impl Opts {
             proto_17: flags & FLAG_PROTO_17 != 0,
             nav_hud: flags & FLAG_NAV_HUD != 0,
             identity: ((flags >> IDENTITY_SHIFT) & 0xf) as u8,
+            leave_to_map: flags & FLAG_LEAVE_TO_MAP != 0,
         }
     }
 }
@@ -64,6 +70,8 @@ pub struct Patcher {
     /// Last speed written to the log, to avoid spamming on every batch.
     speed_logged: i32,
     diag: bool,
+    /// The car's input channel, once the Navigation key is declared on it ([`FLAG_LEAVE_TO_MAP`]).
+    input: Option<u8>,
 }
 
 impl Patcher {
@@ -76,6 +84,7 @@ impl Patcher {
             speed: None,
             speed_logged: i32::MIN,
             diag: false,
+            input: None,
         }
     }
 
@@ -101,6 +110,11 @@ impl Patcher {
         self.night
     }
 
+    /// The input channel to press the Navigation key on when the car vanishes; None unless declared.
+    pub fn input(&self) -> Option<u8> {
+        self.input
+    }
+
     /// True if car->phone messages on `channel` may be patched, so the relay must deliver them reassembled.
     pub fn wants(&self, channel: u8) -> bool {
         let o = self.opts;
@@ -112,6 +126,7 @@ impl Patcher {
                     || o.developer_mode
                     || o.nav_hud
                     || o.identity != 0
+                    || o.leave_to_map
             }
             ch => self.sensor == Some(ch),
         }
@@ -128,9 +143,15 @@ impl Patcher {
         let id = u16::from_be_bytes(id);
         match channel {
             0 if id == MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 => {
-                let (opts, sensor, nav) = (self.opts, &mut self.sensor, &mut self.nav);
+                let (opts, sensor, nav, input) =
+                    (self.opts, &mut self.sensor, &mut self.nav, &mut self.input);
                 apply(msg, |sdr: &mut ServiceDiscoveryResponse| {
-                    let changed = patch_sdr(opts, sensor, sdr);
+                    let mut changed = patch_sdr(opts, sensor, sdr);
+                    if opts.leave_to_map {
+                        let (ch, added) = declare_nav_key(sdr);
+                        *input = ch;
+                        changed |= added;
+                    }
                     if opts.nav_hud {
                         *nav = crate::nav::declare(sdr);
                         // The HUD follows the car's night mode: sensor batches must be seen
@@ -445,6 +466,30 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
     }
 
     changed
+}
+
+/// Adds KEYCODE_NAVIGATION to the car's input service if missing (a key the car simply never sends), so Android Auto
+/// accepts it from the proxy. Returns the input channel (None without an input service) and whether the SDR changed.
+fn declare_nav_key(sdr: &mut ServiceDiscoveryResponse) -> (Option<u8>, bool) {
+    let Some(s) = sdr
+        .services
+        .iter_mut()
+        .find(|s| s.input_source_service.is_some())
+    else {
+        return (None, false);
+    };
+    let ch = u8::try_from(s.id()).ok();
+    let keys = &mut s
+        .input_source_service
+        .mut_or_insert_default()
+        .keycodes_supported;
+    let nav = KeyCode::KEYCODE_NAVIGATION as i32;
+    if keys.contains(&nav) {
+        return (ch, false);
+    }
+    keys.push(nav);
+    info!("patch: Navigation key declared on input channel {ch:?}");
+    (ch, true)
 }
 
 /// Who the head unit is presented as: the car (make/model/year) and the head unit itself (hu_*); None leaves a field.
@@ -829,6 +874,25 @@ mod tests {
             (DHU_MAKE, DHU_MODEL, DHU_MAKE, DHU_MODEL)
         );
         assert_eq!(sensor_types(&r).len(), 3);
+    }
+
+    #[test]
+    fn nav_key_declared_once() {
+        let mut r: ServiceDiscoveryResponse = parse(&sdr());
+        assert_eq!(declare_nav_key(&mut r), (None, false));
+        let mut s = Service::new();
+        s.set_id(7);
+        s.input_source_service.mut_or_insert_default();
+        r.services.push(s);
+        assert_eq!(declare_nav_key(&mut r), (Some(7), true));
+        assert_eq!(declare_nav_key(&mut r), (Some(7), false));
+        let keys = &r
+            .services
+            .last()
+            .unwrap()
+            .input_source_service
+            .keycodes_supported;
+        assert_eq!(keys, &[KeyCode::KEYCODE_NAVIGATION as i32]);
     }
 
     #[test]

@@ -5,10 +5,12 @@ use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
 use crate::nav::{reply_flags, Nav};
 use crate::overlay::{Codec, Overlay};
 use crate::patch::{log_services, Opts, Patcher};
+use crate::protos::key_event::Key;
 use crate::protos::ControlMessageType::{
     MESSAGE_BYEBYE_REQUEST, MESSAGE_BYEBYE_RESPONSE, MESSAGE_ENCAPSULATED_SSL,
 };
-use crate::protos::{ByeByeReason, ByeByeRequest};
+use crate::protos::InputMessageId::INPUT_MESSAGE_INPUT_REPORT;
+use crate::protos::{ByeByeReason, ByeByeRequest, InputReport, KeyCode};
 use crate::{diag, tls, Result};
 use log::{debug, info, warn};
 use protobuf::Message;
@@ -33,6 +35,8 @@ const STALL: Duration = Duration::from_secs(2);
 const SSL: [u8; 2] = (MESSAGE_ENCAPSULATED_SSL as u16).to_be_bytes();
 /// How long the phone has to answer the goodbye the proxy says for a vanished car.
 const BYE: Duration = Duration::from_secs(1);
+/// How long Android Auto has to switch to the map after the proxy presses Navigation for a vanished car.
+const MAP: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
@@ -596,9 +600,89 @@ pub async fn run(
         && !phone.bye
         && !rw.bye
     {
-        bye(&mut phone, &mut plain).await;
+        let ended = match rw.patcher.input() {
+            Some(ch) => leave_to_map(&mut phone, &mut plain, ch).await,
+            None => false,
+        };
+        if !ended {
+            bye(&mut phone, &mut plain).await;
+        }
     }
     end
+}
+
+/// Presses the car's Navigation key for the phone and gives Android Auto [`MAP`] to switch to the map, so the session does
+/// not end on a full-screen app's display (Fermata's companion): ending on one crashes the next session. True if the phone
+/// ended the session itself meanwhile (no goodbye needed).
+async fn leave_to_map(phone: &mut Side, plain: &mut Vec<u8>, ch: u8) -> bool {
+    let press = async {
+        for down in [true, false] {
+            put(
+                &mut phone.tls,
+                &mut phone.out,
+                ch,
+                ENCRYPTED | FIRST | LAST,
+                0,
+                &nav_key(down)?,
+            )?;
+        }
+        phone.drain().await?;
+        // Keep reading meanwhile (TLS records in order), so the phone's video does not stall on a full socket
+        skip_until_end(phone, plain).await
+    };
+    match tokio::time::timeout(MAP, press).await {
+        Err(_) => {
+            info!("car gone: pressed Navigation for the phone");
+            false
+        }
+        Ok(Ok(())) => {
+            info!("car gone: pressed Navigation, the phone ended the session");
+            true
+        }
+        Ok(Err(e)) => {
+            info!("car gone: pressing Navigation failed: {e}");
+            false
+        }
+    }
+}
+
+/// `[INPUT_REPORT id][InputReport]` with one KEYCODE_NAVIGATION press or release.
+fn nav_key(down: bool) -> Result<Vec<u8>> {
+    let mut key = Key::new();
+    key.set_keycode(KeyCode::KEYCODE_NAVIGATION as u32);
+    key.set_down(down);
+    key.set_metastate(0);
+    let mut r = InputReport::new();
+    let us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64);
+    r.set_timestamp(us);
+    r.key_event.mut_or_insert_default().keys.push(key);
+    let mut msg = (INPUT_MESSAGE_INPUT_REPORT as u16).to_be_bytes().to_vec();
+    r.write_to_vec(&mut msg)?;
+    Ok(msg)
+}
+
+/// Reads and drops the phone's frames until it says goodbye or disconnects (Ok), for as long as the caller waits.
+async fn skip_until_end(phone: &mut Side, plain: &mut Vec<u8>) -> Result<()> {
+    loop {
+        let mut pos = 0;
+        while let Some(h) = frame::parse(&phone.inb[pos..]) {
+            let payload = &phone.inb[pos + h.hlen..pos + h.hlen + h.len];
+            plain.clear();
+            open(&mut phone.tls, h.flags, payload, plain)?;
+            pos += h.hlen + h.len;
+            if h.ch == 0 && h.flags & FIRST != 0 && is_bye(plain) {
+                phone.inb.drain(..pos);
+                return Ok(());
+            }
+        }
+        phone.inb.drain(..pos);
+        phone.sock.readable().await?;
+        if !phone.read()? {
+            return Ok(());
+        }
+    }
 }
 
 /// Sends the phone a BYEBYE_REQUEST and waits up to [`BYE`] for its response; best effort.
@@ -830,6 +914,87 @@ mod tests {
         assert_eq!(c.recv().1, VERSION_RESP);
         c.handshake();
         c.send(0, FIRST | LAST, 0, AUTH);
+        assert_eq!(c.recv().1, b"\x00\x0bpong");
+        drop(c);
+        proxy.join().unwrap().unwrap();
+        phone.join().unwrap();
+    }
+
+    /// With FLAG_LEAVE_TO_MAP the Navigation key is declared, and a vanished car first presses it, then says goodbye.
+    #[test]
+    fn vanished_car_leaves_to_map() {
+        use crate::protos::ControlMessageType::*;
+        use crate::protos::*;
+        use protobuf::Message;
+        let mut sdr = ServiceDiscoveryResponse::new();
+        let mut s = Service::new();
+        s.set_id(3);
+        s.input_source_service
+            .mut_or_insert_default()
+            .keycodes_supported = vec![KeyCode::KEYCODE_HOME as i32];
+        sdr.services.push(s);
+        let mut sdr_msg = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
+            .to_be_bytes()
+            .to_vec();
+        sdr.write_to_vec(&mut sdr_msg).unwrap();
+        let (car_peer, car) = pair();
+        let (phone_peer, phone) = pair();
+        let opts = Opts::from_flags(0, crate::patch::FLAG_LEAVE_TO_MAP);
+        let proxy = thread::spawn(move || crate::run(phone, car, &certs(), opts, false, None));
+        let phone = thread::spawn(move || {
+            let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
+            assert_eq!(p.recv().1, VERSION_REQ);
+            p.send(0, FIRST | LAST, 0, VERSION_RESP);
+            p.handshake();
+            assert_eq!(p.recv().1, AUTH);
+            let (_, m) = p.recv();
+            let got = ServiceDiscoveryResponse::parse_from_bytes(&m[2..]).unwrap();
+            assert_eq!(
+                got.services[0].input_source_service.keycodes_supported,
+                [
+                    KeyCode::KEYCODE_HOME as i32,
+                    KeyCode::KEYCODE_NAVIGATION as i32
+                ]
+            );
+            p.send(3, ENCRYPTED | FIRST | LAST, 0, b"\x00\x0bpong");
+            // The car is gone: Navigation pressed and released on its input channel ...
+            for down in [true, false] {
+                let (h, m) = p.recv();
+                assert_eq!((h.ch, h.flags), (3, ENCRYPTED | FIRST | LAST));
+                assert_eq!(
+                    u16::from_be_bytes([m[0], m[1]]),
+                    INPUT_MESSAGE_INPUT_REPORT as u16
+                );
+                let key = &InputReport::parse_from_bytes(&m[2..])
+                    .unwrap()
+                    .key_event
+                    .keys[0];
+                assert_eq!(
+                    (key.keycode(), key.down()),
+                    (KeyCode::KEYCODE_NAVIGATION as u32, down)
+                );
+            }
+            // ... video still flows while Android Auto switches, then the goodbye
+            p.send(5, ENCRYPTED | FIRST | LAST, 0, b"\x00\x00frame");
+            let (h, m) = p.recv();
+            assert_eq!(
+                (h.ch, u16::from_be_bytes([m[0], m[1]])),
+                (0, MESSAGE_BYEBYE_REQUEST as u16)
+            );
+            p.send(
+                0,
+                ENCRYPTED | FIRST | LAST,
+                0,
+                &(MESSAGE_BYEBYE_RESPONSE as u16).to_be_bytes(),
+            );
+        });
+
+        let mut c = Peer::new(car_peer, tls::client(&certs()).unwrap());
+        c.send(0, FIRST | LAST, 0, VERSION_REQ);
+        assert_eq!(c.recv().1, VERSION_RESP);
+        c.handshake();
+        c.send(0, FIRST | LAST, 0, AUTH);
+        c.send(0, ENCRYPTED | FIRST | LAST, 0, &sdr_msg);
         assert_eq!(c.recv().1, b"\x00\x0bpong");
         drop(c);
         proxy.join().unwrap().unwrap();

@@ -8,6 +8,7 @@ object Native {
     const val FLAG_DEVELOPER_MODE = 4
     const val FLAG_NAV_HUD = 8
     const val FLAG_PROTO_17 = 32
+    const val FLAG_LEAVE_TO_MAP = 64
 
     // Test sessions: identity preset (core PRESETS) in bits 8..11
     const val IDENTITY_SHIFT = 8

@@ -48,6 +48,10 @@ class Prefs(
     var developerMode by flag(true)
     var proto17 by flag()
 
+    // When the car vanishes, press its Navigation key before the goodbye: a session ending on Fermata's full-screen display
+    // crashes Android Auto's next session
+    var leaveToMap by flag(true)
+
     // Navigation hints over the car's video (NavHud): the channel (settings), whether shown now (the notification's
     // Show/Hide hints; set on when the feature is turned on), and how
     var navHud by flag()
@@ -91,6 +95,7 @@ class Prefs(
                 (if (videoInMotion) Native.FLAG_VIDEO_IN_MOTION else 0) or
                 (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0) or
                 (if (proto17) Native.FLAG_PROTO_17 else 0) or
+                (if (leaveToMap) Native.FLAG_LEAVE_TO_MAP else 0) or
                 (if (navHud) Native.FLAG_NAV_HUD else 0)
 
     private fun flag(default: Boolean = false) =

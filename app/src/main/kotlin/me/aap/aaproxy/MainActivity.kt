@@ -359,6 +359,7 @@ class MainActivity : ComponentActivity() {
                         Text(stringResource(R.string.open_aa))
                     }
                     Toggle(stringResource(R.string.proto17), stringResource(R.string.proto17_desc), prefs::proto17)
+                    Toggle(stringResource(R.string.leave_to_map), stringResource(R.string.leave_to_map_desc), prefs::leaveToMap)
                     var target by remember { mutableStateOf(prefs.testHeadUnit) }
                     OutlinedTextField(
                         target,
