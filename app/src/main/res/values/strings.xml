@@ -103,4 +103,6 @@
 	<string name="tip_accept">On the first connection, the car may ask whether to use this device for Android Auto. Accept it.</string>
 	<string name="tip_wireless">Disable wireless Android Auto in the Android Auto settings: tap the version 10 times to enable the dev mode, open the menu and choose “Developer settigs”.</string>
 	<string name="tip_hus">Before the drive, start the head unit server: in the Android Auto settings, open the menu and choose “Start head unit server”.</string>
+	<string name="probe_label">AA Proxy window probe (debug)</string>
+	<string name="probe_desc">Experiment: logs which app is on the car screen. Read-only; enable only for testing, then turn off.</string>
 </resources>
