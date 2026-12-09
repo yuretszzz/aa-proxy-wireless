@@ -67,8 +67,6 @@
 	<string name="hud_green_desc">Google Maps\' teal and near-black green: teal by day, near-black at night (when the car reports night) so it does not glare over video; off: neutral dark grey.</string>
 	<string name="hud_keep">Keep re-encoding during the route</string>
 	<string name="hud_keep_desc">Each time the hint appears or disappears, Android Auto briefly shows the navigation full screen. When on, the phone keeps re-encoding the video between maneuvers (more battery and heat) so this happens only when the route starts and ends.</string>
-	<string name="hud_fermata">Only over Fermata</string>
-	<string name="hud_fermata_desc">Show the hint only while Fermata is the app on the car screen (it is detected by its own overlay). Off: show it over any full-screen app.</string>
 	<string name="hud_action_show">Show hints</string>
 	<string name="hud_action_hide">Hide hints</string>
 	<string name="hud_m">%1$s m</string>

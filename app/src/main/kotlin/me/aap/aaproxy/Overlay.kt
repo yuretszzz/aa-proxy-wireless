@@ -8,7 +8,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.util.Log
 import java.nio.ByteBuffer
 
@@ -54,13 +53,6 @@ object Overlay {
     internal var image: Image? = null
         private set
 
-    // When another app (Fermata) last put an overlay up: used to show the nav HUD only over Fermata
-    @Volatile
-    private var appOverlayAt = 0L
-
-    /** True if an app overlay is up now or was within [windowMs] (Fermata is the foreground app). */
-    internal fun appOverlayActive(windowMs: Long) =
-        image != null || SystemClock.elapsedRealtime() - appOverlayAt < windowMs
 
     private val main = Handler(Looper.getMainLooper())
     private val timer = Runnable(::hide)
@@ -125,12 +117,10 @@ object Overlay {
     ): Image {
         val img = Image(b, x, y, timeout.coerceIn(100L, 60_000L))
         image = img
-        appOverlayAt = SystemClock.elapsedRealtime()
         main.removeCallbacks(timer)
         main.postDelayed(timer, DRAW_WAIT_MS)
         tc?.redraw()
         Native.overlay(true)
-        NavHud.refresh()
         return img
     }
 
@@ -138,11 +128,9 @@ object Overlay {
     fun hide() {
         image = null
         shown = null
-        appOverlayAt = SystemClock.elapsedRealtime()
         main.removeCallbacks(timer)
         tc?.redraw()
         Native.overlay(hud != null)
-        NavHud.refresh()
     }
 
     /** The navigation HUD's own layer (NavHud), under other apps' images: neither replaces the other. */

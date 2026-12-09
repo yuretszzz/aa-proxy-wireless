@@ -276,9 +276,6 @@ class MainActivity : ComponentActivity() {
                         Toggle(stringResource(R.string.hud_keep), stringResource(R.string.hud_keep_desc), prefs::navHudKeep) {
                             NavHud.refresh()
                         }
-                        Toggle(stringResource(R.string.hud_fermata), stringResource(R.string.hud_fermata_desc), prefs::navHudFermata) {
-                            NavHud.refresh()
-                        }
                     }
                     Hint(stringResource(R.string.changes_hint))
                 }

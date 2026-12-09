@@ -10,6 +10,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Handler
+import android.os.SystemClock
 import android.os.Looper
 import android.text.format.DateFormat
 import android.util.Log
@@ -41,9 +42,6 @@ object NavHud {
 
     // Re-shows the current image before TIMEOUT_MS runs out while the route is active
     private const val KEEP_ALIVE_MS = 30_000L
-
-    // Treat Fermata as the foreground app for this long after its last overlay (bridges gaps between its images)
-    private const val FERMATA_WINDOW_MS = 12_000L
     private const val BLANK = "blank"
     private val blank: Bitmap by lazy { Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888) }
     private val keepAlive =
@@ -51,6 +49,10 @@ object NavHud {
             key = null
             refresh()
         }
+
+    // When the current HUD image was last (re)shown: re-show every KEEP_ALIVE_MS so the overlay timer never expires
+    // (frequent nav updates would otherwise keep deferring keepAlive forever, letting the image time out at TIMEOUT_MS)
+    private var shownAt = 0L
 
     private class State(
         val active: Boolean,
@@ -116,30 +118,32 @@ object NavHud {
 
     /** Main thread: re-evaluates after a state or settings change. */
     fun refresh() {
-        main.removeCallbacks(keepAlive)
         val app = Overlay.app ?: return
         val prefs = Prefs(app)
         val s = state
         if (!prefs.navHud || !prefs.navHudShow || s == null || !s.active) return hide()
-        // Only over Fermata: show the hint while Fermata (its overlay) is the foreground app
-        if (prefs.navHudFermata && !Overlay.appOverlayActive(FERMATA_WINDOW_MS)) return hide()
         if (s.meters !in 0..prefs.navHudDistance) {
             if (!prefs.navHudKeep) return hide()
             // Every switch of the overlay makes Android Auto flash its navigation full screen, so between maneuvers
             // the transcoder keeps running with a blank image until the route ends
-            if (key != BLANK || Overlay.hud !== shown || shown == null) {
+            val stale = SystemClock.elapsedRealtime() - shownAt >= KEEP_ALIVE_MS
+            if (key != BLANK || Overlay.hud !== shown || shown == null || stale) {
                 key = BLANK
-                shown = Overlay.showHud(blank, 0f, 0f, TIMEOUT_MS)
+                showHud(blank, 0f, 0f)
             }
-            main.postDelayed(keepAlive, KEEP_ALIVE_MS)
             return
         }
         val street = prefs.navHudStreet
         val eta = if (prefs.navHudEta) eta(app, s) else ""
         val k = "${s.maneuver}|${s.exit}|${s.value}|${s.unit}|${s.meters}|${if (street) s.road else ""}|$eta|${s.then}|${s.thenExit}|${s.lanes.contentToString()}|${s.image.size}|${prefs.navHudBar}|${prefs.navHudGreen}|${s.night}|${prefs.navHudX}|${prefs.navHudY}"
-        // Unchanged picture: keep it (its countdown restarts only on a change)
+        // Unchanged picture: keep it, but re-show every KEEP_ALIVE_MS so its overlay countdown never expires
         if (k == key && Overlay.hud === shown && shown != null) {
-            main.postDelayed(keepAlive, KEEP_ALIVE_MS)
+            if (SystemClock.elapsedRealtime() - shownAt >= KEEP_ALIVE_MS) {
+                shown = shown?.let { Overlay.showHud(it.bitmap, it.x, it.y, TIMEOUT_MS) }
+                shownAt = SystemClock.elapsedRealtime()
+                main.removeCallbacks(keepAlive)
+                main.postDelayed(keepAlive, KEEP_ALIVE_MS)
+            }
             return
         }
         val green = prefs.navHudGreen
@@ -151,8 +155,18 @@ object NavHud {
         fonts(app)
         val b = render(app, s, street, eta, prefs.navHudBar) ?: return hide()
         key = k
-        shown = Overlay.showHud(b, prefs.navHudX / 100f, prefs.navHudY / 100f, TIMEOUT_MS)
-        // An unchanged hint (e.g. standing at a light) must outlive the overlay's timeout too
+        showHud(b, prefs.navHudX / 100f, prefs.navHudY / 100f)
+    }
+
+    /** Shows [b] on the HUD layer, records the time, and arms the keep-alive re-show (fallback when nav updates pause). */
+    private fun showHud(
+        b: android.graphics.Bitmap,
+        x: Float,
+        y: Float,
+    ) {
+        shown = Overlay.showHud(b, x, y, TIMEOUT_MS)
+        shownAt = SystemClock.elapsedRealtime()
+        main.removeCallbacks(keepAlive)
         main.postDelayed(keepAlive, KEEP_ALIVE_MS)
     }
 
