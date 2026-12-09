@@ -19,7 +19,7 @@
 		android:name="android.permission.NEARBY_WIFI_DEVICES"
 		android:usesPermissionFlags="neverForLocation" />
 	<uses-permission android:name="android.permission.INTERNET" />
-	<!-- Android 17 (target SDK 37) blocks traffic to local-network addresses (car Wi-Fi 10.42.1.1) without it -->
+	<!-- Android 17 (target SDK 37) blocks traffic to local-network addresses (the car's Wi-Fi) without it -->
 	<uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 	<uses-permission android:name="android.permission.WAKE_LOCK" />
 	<!-- Optional, granted over adb only (pm grant ... READ_LOGS): Android Auto's lines and crashes in the diagnostic report -->

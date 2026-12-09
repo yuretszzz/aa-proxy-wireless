@@ -340,13 +340,16 @@ impl Overlay {
                     .find(|s| patch::main_video(&s.media_sink_service))
                 {
                     self.video = u8::try_from(s.id()).ok();
-                    let fps60 = Some(VideoFrameRateType::VIDEO_FPS_60.into());
                     self.configs = s
                         .media_sink_service
                         .video_configs
                         .iter()
                         .map(|c| {
-                            let fps = if c.frame_rate == fps60 { 60 } else { 30 };
+                            // An omitted frame_rate means the enum's first value, VIDEO_FPS_60
+                            let fps = match c.frame_rate() {
+                                VideoFrameRateType::VIDEO_FPS_60 => 60,
+                                VideoFrameRateType::VIDEO_FPS_30 => 30,
+                            };
                             let (wm, hm) = (c.width_margin() as i32, c.height_margin() as i32);
                             (fps, wm, hm, c.density() as i32)
                         })
