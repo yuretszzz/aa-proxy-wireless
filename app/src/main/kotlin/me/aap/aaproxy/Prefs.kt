@@ -63,6 +63,9 @@ class Prefs(
         get() = sp.getInt("navHudY", 0)
         set(v) = sp.edit { putInt("navHudY", v.coerceIn(0, 100)) }
     var diag by flag()
+
+    // Experimental: the proxy opens the car's vendor extension (an OEM channel no phone app uses) and logs what comes
+    var vendorProbe by flag()
     var autoUpdate by flag()
 
     val flags: Int
@@ -70,7 +73,8 @@ class Prefs(
             (if (noTapRestriction) Native.FLAG_NO_TAP_RESTRICTION else 0) or
                 (if (videoInMotion) Native.FLAG_VIDEO_IN_MOTION else 0) or
                 (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0) or
-                (if (navHud) Native.FLAG_NAV_HUD else 0)
+                (if (navHud) Native.FLAG_NAV_HUD else 0) or
+                (if (vendorProbe) Native.FLAG_VENDOR_PROBE else 0)
 
     private fun flag(default: Boolean = false) =
         object : ReadWriteProperty<Any?, Boolean> {

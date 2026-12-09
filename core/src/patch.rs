@@ -13,6 +13,7 @@ pub const FLAG_NO_TAP_RESTRICTION: i32 = 1;
 pub const FLAG_VIDEO_IN_MOTION: i32 = 2;
 pub const FLAG_DEVELOPER_MODE: i32 = 4;
 pub const FLAG_NAV_HUD: i32 = 8;
+pub const FLAG_VENDOR_PROBE: i32 = 16;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -26,6 +27,8 @@ pub struct Opts {
     pub developer_mode: bool,
     /// Declare a navigation status channel to the phone for the HUD (`nav`).
     pub nav_hud: bool,
+    /// Experimental: open the car's vendor extension and log what it sends (`vendor`).
+    pub vendor_probe: bool,
 }
 
 impl Opts {
@@ -37,6 +40,7 @@ impl Opts {
             video_in_motion: flags & FLAG_VIDEO_IN_MOTION != 0,
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
             nav_hud: flags & FLAG_NAV_HUD != 0,
+            vendor_probe: flags & FLAG_VENDOR_PROBE != 0,
         }
     }
 }
@@ -48,6 +52,8 @@ pub struct Patcher {
     nav: Option<u8>,
     /// The car's last night mode report (`SENSOR_NIGHT_MODE`), for the HUD's colors.
     night: Option<bool>,
+    /// The car's vendor extension channel, when probing.
+    vendor: Option<u8>,
 }
 
 impl Patcher {
@@ -57,6 +63,7 @@ impl Patcher {
             sensor: None,
             nav: None,
             night: None,
+            vendor: None,
         }
     }
 
@@ -68,11 +75,22 @@ impl Patcher {
         self.night
     }
 
+    pub fn vendor(&self) -> Option<u8> {
+        self.vendor
+    }
+
     /// True if car->phone messages on `channel` may be patched, so the relay must deliver them reassembled.
     pub fn wants(&self, channel: u8) -> bool {
         let o = self.opts;
         match channel {
-            0 => o.dpi > 0 || o.no_tap_restriction || o.video_in_motion || o.developer_mode || o.nav_hud,
+            0 => {
+                o.dpi > 0
+                    || o.no_tap_restriction
+                    || o.video_in_motion
+                    || o.developer_mode
+                    || o.nav_hud
+                    || o.vendor_probe
+            }
             ch => self.sensor == Some(ch),
         }
     }
@@ -89,8 +107,16 @@ impl Patcher {
         match channel {
             0 if id == MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 => {
                 let (opts, sensor, nav) = (self.opts, &mut self.sensor, &mut self.nav);
+                let vendor = &mut self.vendor;
                 apply(msg, |sdr: &mut ServiceDiscoveryResponse| {
                     let changed = patch_sdr(opts, sensor, sdr);
+                    if opts.vendor_probe {
+                        *vendor = sdr
+                            .services
+                            .iter()
+                            .find(|s| s.vendor_extension_service.is_some())
+                            .and_then(|s| u8::try_from(s.id()).ok());
+                    }
                     if opts.nav_hud {
                         *nav = crate::nav::declare(sdr);
                         // The HUD follows the car's night mode: sensor batches must be seen
@@ -182,7 +208,11 @@ fn service_kind(s: &Service) -> String {
                 .iter()
                 .map(|c| {
                     let res = format!("{:?}", c.codec_resolution());
-                    let fps = if c.frame_rate == Some(VideoFrameRateType::VIDEO_FPS_60.into()) { 60 } else { 30 };
+                    let fps = if c.frame_rate == Some(VideoFrameRateType::VIDEO_FPS_60.into()) {
+                        60
+                    } else {
+                        30
+                    };
                     let codec = if c.video_codec_type.is_some() {
                         format!(" {:?}", c.video_codec_type())
                     } else {
@@ -220,11 +250,19 @@ fn service_kind(s: &Service) -> String {
             v.service_name(),
             v.package_white_list.join(" "),
             data.len(),
-            if hex.is_empty() { String::new() } else { format!(" {hex}") }
+            if hex.is_empty() {
+                String::new()
+            } else {
+                format!(" {hex}")
+            }
         );
     }
     if let Some(src) = s.sensor_source_service.as_ref() {
-        let list: Vec<String> = src.sensors.iter().map(|x| format!("{:?}", x.sensor_type())).collect();
+        let list: Vec<String> = src
+            .sensors
+            .iter()
+            .map(|x| format!("{:?}", x.sensor_type()))
+            .collect();
         return format!("sensors({})", list.join(" "));
     }
     let kind = if s.input_source_service.is_some() {
@@ -477,7 +515,9 @@ mod tests {
         v.package_white_list = vec!["a.b".into(), "c.d".into()];
         v.set_data(vec![0xab, 0x01]);
         r.services.push(ext);
-        assert!(services(&r).ends_with(", 10:vendor_extension(name=\"com.example.ext\" apps=[a.b c.d] data=2B ab01)"));
+        assert!(services(&r).ends_with(
+            ", 10:vendor_extension(name=\"com.example.ext\" apps=[a.b c.d] data=2B ab01)"
+        ));
         let mut nav = Service::new();
         nav.set_id(8);
         let n = nav.navigation_status_service.mut_or_insert_default();
@@ -516,13 +556,14 @@ mod tests {
         assert_eq!(Opts::from_flags(-1, 0).dpi, 0);
         assert_eq!(Opts::from_flags(65_536, 0).dpi, 0);
         assert_eq!(
-            Opts::from_flags(160, 15),
+            Opts::from_flags(160, 31),
             Opts {
                 dpi: 160,
                 no_tap_restriction: true,
                 video_in_motion: true,
                 developer_mode: true,
-                nav_hud: true
+                nav_hud: true,
+                vendor_probe: true,
             }
         );
     }

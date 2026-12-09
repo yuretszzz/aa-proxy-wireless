@@ -40,6 +40,8 @@
 	<string name="dev_desc">Enables the Android Auto capabilities for testing and development.</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
 
+	<string name="vendor_probe">Listen to the car\'s vendor channel</string>
+	<string name="vendor_probe_desc">Experimental. The car may declare a channel for its maker\'s own phone apps (Toyota: com.toyota.oemapp), which no app on the phone opens. When on, the proxy opens it 10 s into each session, only listens and writes what the car sends to the detailed log. If sessions start failing, turn it off.</string>
 	<string name="test_hu">Test head unit (host:port)</string>
 	<string name="test_hu_desc">For development: one session against a head unit emulator instead of the car, without Bluetooth and Wi-Fi. With the desktop head unit: adb reverse tcp:5000 tcp:5000 and a relay between ports 5000 and 5277 on the computer.</string>
 	<string name="test_start">Start test session</string>

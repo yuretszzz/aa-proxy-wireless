@@ -283,6 +283,7 @@ class MainActivity : ComponentActivity() {
                         lifecycleScope.launch(Dispatchers.IO) { Diag.update(applicationContext) }
                     }
                     Hint(stringResource(R.string.diag_bt))
+                    Toggle(stringResource(R.string.vendor_probe), stringResource(R.string.vendor_probe_desc), prefs::vendorProbe)
                     var target by remember { mutableStateOf(prefs.testHeadUnit) }
                     OutlinedTextField(
                         target,

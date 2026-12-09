@@ -7,6 +7,7 @@ object Native {
     const val FLAG_VIDEO_IN_MOTION = 2
     const val FLAG_DEVELOPER_MODE = 4
     const val FLAG_NAV_HUD = 8
+    const val FLAG_VENDOR_PROBE = 16
     const val OUT_KEY = 1
     const val OUT_CONFIG = 2
     const val OUT_FAILED = 4
