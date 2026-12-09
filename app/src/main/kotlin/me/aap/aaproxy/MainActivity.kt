@@ -258,6 +258,12 @@ class MainActivity : ComponentActivity() {
                         Toggle(stringResource(R.string.hud_bar), stringResource(R.string.hud_bar_desc), prefs::navHudBar) {
                             NavHud.refresh()
                         }
+                        Percent(stringResource(R.string.hud_x), stringResource(R.string.hud_x_desc), prefs::navHudX) {
+                            NavHud.refresh()
+                        }
+                        Percent(stringResource(R.string.hud_y), stringResource(R.string.hud_y_desc), prefs::navHudY) {
+                            NavHud.refresh()
+                        }
                         Toggle(stringResource(R.string.hud_green), stringResource(R.string.hud_green_desc), prefs::navHudGreen) {
                             NavHud.refresh()
                         }

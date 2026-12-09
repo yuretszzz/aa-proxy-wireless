@@ -131,7 +131,7 @@ object NavHud {
         }
         val street = prefs.navHudStreet
         val eta = if (prefs.navHudEta) eta(app, s) else ""
-        val k = "${s.maneuver}|${s.exit}|${s.value}|${s.unit}|${s.meters}|${if (street) s.road else ""}|$eta|${s.then}|${s.thenExit}|${s.lanes.contentToString()}|${s.image.size}|${prefs.navHudBar}|${prefs.navHudGreen}|${s.night}"
+        val k = "${s.maneuver}|${s.exit}|${s.value}|${s.unit}|${s.meters}|${if (street) s.road else ""}|$eta|${s.then}|${s.thenExit}|${s.lanes.contentToString()}|${s.image.size}|${prefs.navHudBar}|${prefs.navHudGreen}|${s.night}|${prefs.navHudX}|${prefs.navHudY}"
         // Unchanged picture: keep it (its countdown restarts only on a change)
         if (k == key && Overlay.hud === shown && shown != null) {
             main.postDelayed(keepAlive, KEEP_ALIVE_MS)
@@ -146,7 +146,7 @@ object NavHud {
         fonts(app)
         val b = render(app, s, street, eta, prefs.navHudBar) ?: return hide()
         key = k
-        shown = Overlay.showHud(b, 0f, 0f, TIMEOUT_MS)
+        shown = Overlay.showHud(b, prefs.navHudX / 100f, prefs.navHudY / 100f, TIMEOUT_MS)
         // An unchanged hint (e.g. standing at a light) must outlive the overlay's timeout too
         main.postDelayed(keepAlive, KEEP_ALIVE_MS)
     }
@@ -366,10 +366,11 @@ object NavHud {
         val h = u + (if (lanes.isEmpty()) 0f else laneH + pad) + textH + (if (textH > 0) pad else 0f)
         val chipH = if (then.isEmpty()) 0f else chipP.fontSpacing + pad
         val chipW = if (then.isEmpty()) 0f else chipP.measureText(then) + 2 * pad
+        // A margin on every side: the card keeps off the screen's edges wherever it is placed
         val bmp =
             Bitmap.createBitmap(
-                (margin + maxOf(w, chipW)).toInt() + 1,
-                (margin + h + (if (chipH > 0) pad * 0.5f + chipH else 0f)).toInt() + 1,
+                (2 * margin + maxOf(w, chipW)).toInt() + 1,
+                (2 * margin + h + (if (chipH > 0) pad * 0.5f + chipH else 0f)).toInt() + 1,
                 Bitmap.Config.ARGB_8888,
             )
         val c = Canvas(bmp)

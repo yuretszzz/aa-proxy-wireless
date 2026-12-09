@@ -56,7 +56,11 @@
 	<string name="hud_eta_title">Arrival time</string>
 	<string name="hud_eta_desc">Adds the estimated arrival time below the distance, when the navigation app reports it.</string>
 	<string name="hud_bar">Status bar layout</string>
-	<string name="hud_bar_desc">One thin line across the top of the screen instead of the card at the left edge.</string>
+	<string name="hud_bar_desc" formatted="false">One thin line across the whole width instead of a card; the vertical position below places it (0% top, 100% bottom).</string>
+	<string name="hud_x">Horizontal position</string>
+	<string name="hud_x_desc" formatted="false">0% is the left edge, 100% the right one. Changes show at once while a route is guided.</string>
+	<string name="hud_y">Vertical position</string>
+	<string name="hud_y_desc" formatted="false">0% is the top edge, 100% the bottom one.</string>
 	<string name="hud_green">Google Maps colors</string>
 	<string name="hud_green_desc">Google Maps\' teal and near-black green: teal by day, near-black at night (when the car reports night) so it does not glare over video; off: neutral dark grey.</string>
 	<string name="hud_keep">Keep re-encoding during the route</string>

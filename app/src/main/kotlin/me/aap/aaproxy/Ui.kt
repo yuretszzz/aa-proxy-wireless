@@ -19,12 +19,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -39,6 +41,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import kotlin.reflect.KMutableProperty0
 
 @Composable
@@ -165,6 +168,34 @@ fun Toggle(
             Hint(desc)
         }
         Switch(on, null)
+    }
+}
+
+/** A 0..100 % setting in 5 % steps, applied while sliding. */
+@Composable
+fun Percent(
+    title: String,
+    desc: String,
+    pref: KMutableProperty0<Int>,
+    onChange: () -> Unit = {},
+) {
+    var v by remember { mutableIntStateOf(pref.get()) }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text("$title: $v%", style = MaterialTheme.typography.bodyLarge)
+        Hint(desc)
+        Slider(
+            v.toFloat(),
+            {
+                val n = it.roundToInt()
+                if (n != v) {
+                    v = n
+                    pref.set(n)
+                    onChange()
+                }
+            },
+            valueRange = 0f..100f,
+            steps = 19,
+        )
     }
 }
 

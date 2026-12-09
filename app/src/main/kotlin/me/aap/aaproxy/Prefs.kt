@@ -54,6 +54,14 @@ class Prefs(
     var navHudDistance: Int
         get() = sp.getInt("navHudDistance", 500)
         set(v) = sp.edit { putInt("navHudDistance", v) }
+
+    // Where the hint sits, in percent of the free space: 0/0 is the top left corner (nearest a left-hand drive's driver)
+    var navHudX: Int
+        get() = sp.getInt("navHudX", 0)
+        set(v) = sp.edit { putInt("navHudX", v.coerceIn(0, 100)) }
+    var navHudY: Int
+        get() = sp.getInt("navHudY", 0)
+        set(v) = sp.edit { putInt("navHudY", v.coerceIn(0, 100)) }
     var diag by flag()
     var autoUpdate by flag()
 

@@ -77,7 +77,11 @@ impl NavState {
 
 /// Adds the HUD's navigation status service to `sdr` unless the car declares one; returns its channel.
 pub fn declare(sdr: &mut ServiceDiscoveryResponse) -> Option<u8> {
-    if sdr.services.iter().any(|s| s.navigation_status_service.is_some()) {
+    if sdr
+        .services
+        .iter()
+        .any(|s| s.navigation_status_service.is_some())
+    {
         info!("nav: the car has its own navigation status service; HUD off");
         return None;
     }
@@ -104,7 +108,15 @@ fn legacy_maneuver(e: &NavigationNextTurnEvent) -> i32 {
     use navigation_next_turn_event::TurnSide as S;
     let left = e.turn_side() == S::LEFT;
     let right = e.turn_side() == S::RIGHT;
-    let side = |l: T, r: T, none: T| if left { l } else if right { r } else { none };
+    let side = |l: T, r: T, none: T| {
+        if left {
+            l
+        } else if right {
+            r
+        } else {
+            none
+        }
+    };
     let t = match e.event() {
         E::UNKNOWN => T::UNKNOWN,
         E::DEPART => T::DEPART,
@@ -114,15 +126,20 @@ fn legacy_maneuver(e: &NavigationNextTurnEvent) -> i32 {
         E::SHARP_TURN => side(T::TURN_SHARP_LEFT, T::TURN_SHARP_RIGHT, T::STRAIGHT),
         E::U_TURN => side(T::U_TURN_LEFT, T::U_TURN_RIGHT, T::U_TURN_LEFT),
         E::ON_RAMP => side(T::ON_RAMP_NORMAL_LEFT, T::ON_RAMP_NORMAL_RIGHT, T::STRAIGHT),
-        E::OFF_RAMP => side(T::OFF_RAMP_NORMAL_LEFT, T::OFF_RAMP_NORMAL_RIGHT, T::STRAIGHT),
+        E::OFF_RAMP => side(
+            T::OFF_RAMP_NORMAL_LEFT,
+            T::OFF_RAMP_NORMAL_RIGHT,
+            T::STRAIGHT,
+        ),
         E::FORK => side(T::FORK_LEFT, T::FORK_RIGHT, T::STRAIGHT),
         E::MERGE => side(T::MERGE_LEFT, T::MERGE_RIGHT, T::MERGE_SIDE_UNSPECIFIED),
         E::ROUNDABOUT_ENTER => T::ROUNDABOUT_ENTER,
         E::ROUNDABOUT_EXIT => T::ROUNDABOUT_EXIT,
-        // Right-hand traffic goes counterclockwise; left-hand (turn side RIGHT) clockwise.
+        // Turn side is the traffic side here: RIGHT for right-hand traffic (counterclockwise), whatever the exit,
+        // as Google Maps sent it on a drive in right-hand traffic; LEFT for left-hand traffic (clockwise).
         E::ROUNDABOUT_ENTER_AND_EXIT => side(
-            T::ROUNDABOUT_ENTER_AND_EXIT_CCW,
             T::ROUNDABOUT_ENTER_AND_EXIT_CW,
+            T::ROUNDABOUT_ENTER_AND_EXIT_CCW,
             T::ROUNDABOUT_ENTER_AND_EXIT_CCW,
         ),
         E::STRAIGHT => T::STRAIGHT,
@@ -205,7 +222,9 @@ impl Nav {
                 info!("nav: phone opened the HUD channel");
                 let mut r = ChannelOpenResponse::new();
                 r.set_status(MessageStatus::STATUS_SUCCESS);
-                let mut out = (MESSAGE_CHANNEL_OPEN_RESPONSE as u16).to_be_bytes().to_vec();
+                let mut out = (MESSAGE_CHANNEL_OPEN_RESPONSE as u16)
+                    .to_be_bytes()
+                    .to_vec();
                 r.write_to_vec(&mut out).ok()?;
                 return Some(out);
             }
@@ -343,7 +362,13 @@ mod tests {
             sdr.services.push(s);
         }
         assert_eq!(declare(&mut sdr), Some(3));
-        let n = sdr.services.last().unwrap().navigation_status_service.as_ref().unwrap();
+        let n = sdr
+            .services
+            .last()
+            .unwrap()
+            .navigation_status_service
+            .as_ref()
+            .unwrap();
         assert_eq!(n.type_(), InstrumentClusterType::IMAGE);
         assert_eq!(n.image_options.width(), IMAGE_SIDE);
         // The car's own (or an already added) service: left alone
@@ -359,11 +384,30 @@ mod tests {
         req.set_service_id(9);
         let (h, p) = frame(&msg(MESSAGE_CHANNEL_OPEN_REQUEST as u16, &req));
         let r = nav.phone(h, &p).unwrap().unwrap();
-        assert_eq!(u16::from_be_bytes([r[0], r[1]]), MESSAGE_CHANNEL_OPEN_RESPONSE as u16);
+        assert_eq!(
+            u16::from_be_bytes([r[0], r[1]]),
+            MESSAGE_CHANNEL_OPEN_RESPONSE as u16
+        );
         let resp = ChannelOpenResponse::parse_from_bytes(&r[2..]).unwrap();
         assert_eq!(resp.status(), MessageStatus::STATUS_SUCCESS);
         assert_eq!(reply_flags(h.flags), h.flags);
         assert!(nav.take_change().is_none());
+    }
+
+    /// Roundabout turn side is the traffic side: RIGHT (as sent in right-hand traffic) is counterclockwise.
+    #[test]
+    fn legacy_roundabout_direction() {
+        use navigation_maneuver::NavigationType as T;
+        use navigation_next_turn_event::{NextTurnEnum, TurnSide};
+        let mut t = NavigationNextTurnEvent::new();
+        t.set_event(NextTurnEnum::ROUNDABOUT_ENTER_AND_EXIT);
+        for (side, want) in [
+            (TurnSide::RIGHT, T::ROUNDABOUT_ENTER_AND_EXIT_CCW),
+            (TurnSide::LEFT, T::ROUNDABOUT_ENTER_AND_EXIT_CW),
+        ] {
+            t.set_turn_side(side);
+            assert_eq!(legacy_maneuver(&t), want.value());
+        }
     }
 
     #[test]
@@ -380,12 +424,20 @@ mod tests {
         d.set_distance_meters(1234);
         d.set_time_to_turn_seconds(60);
         d.set_display_distance_e3(1200);
-        d.set_display_distance_unit(navigation_next_turn_distance_event::DistanceUnits::KILOMETERS_P1);
-        let (h, p) = frame(&msg(INSTRUMENT_CLUSTER_NAVIGATION_DISTANCE_EVENT as u16, &d));
+        d.set_display_distance_unit(
+            navigation_next_turn_distance_event::DistanceUnits::KILOMETERS_P1,
+        );
+        let (h, p) = frame(&msg(
+            INSTRUMENT_CLUSTER_NAVIGATION_DISTANCE_EVENT as u16,
+            &d,
+        ));
         nav.phone(h, &p).unwrap();
         let s = nav.take_change().unwrap().clone();
         assert!(s.active);
-        assert_eq!(s.maneuver, navigation_maneuver::NavigationType::TURN_NORMAL_LEFT.value());
+        assert_eq!(
+            s.maneuver,
+            navigation_maneuver::NavigationType::TURN_NORMAL_LEFT.value()
+        );
         assert_eq!((s.meters, s.seconds, s.value.as_str()), (1234, 60, "1.2"));
         assert_eq!(s.road, "Str. Valea Trandafirilor");
         assert_eq!(s.image.len(), 4);
@@ -406,10 +458,18 @@ mod tests {
         step.maneuver
             .mut_or_insert_default()
             .set_type(navigation_maneuver::NavigationType::ROUNDABOUT_ENTER_AND_EXIT_CCW);
-        step.maneuver.mut_or_insert_default().set_roundabout_exit_number(2);
-        step.cue.mut_or_insert_default().alternate_text.push("Bd. Dacia".into());
+        step.maneuver
+            .mut_or_insert_default()
+            .set_roundabout_exit_number(2);
+        step.cue
+            .mut_or_insert_default()
+            .alternate_text
+            .push("Bd. Dacia".into());
         use navigation_lane::lane_direction::Shape;
-        for dirs in [&[(Shape::NORMAL_LEFT, false)][..], &[(Shape::STRAIGHT, true), (Shape::SLIGHT_RIGHT, false)]] {
+        for dirs in [
+            &[(Shape::NORMAL_LEFT, false)][..],
+            &[(Shape::STRAIGHT, true), (Shape::SLIGHT_RIGHT, false)],
+        ] {
             let mut lane = NavigationLane::new();
             for &(shape, hl) in dirs {
                 let mut d = navigation_lane::LaneDirection::new();
@@ -438,13 +498,25 @@ mod tests {
         dest.set_time_to_arrival_seconds(838);
         dest.set_estimated_time_at_arrival("20:57".into());
         pos.destination_distances.push(dest);
-        let (h, p) = frame(&msg(INSTRUMENT_CLUSTER_NAVIGATION_CURRENT_POSITION as u16, &pos));
+        let (h, p) = frame(&msg(
+            INSTRUMENT_CLUSTER_NAVIGATION_CURRENT_POSITION as u16,
+            &pos,
+        ));
         nav.phone(h, &p).unwrap();
         let s = nav.take_change().unwrap();
-        assert_eq!((s.exit, s.road.as_str(), s.meters, s.seconds), (2, "Bd. Dacia", 40, 16));
-        assert_eq!((s.value.as_str(), s.unit), ("40", navigation_distance::DistanceUnits::METERS.value()));
+        assert_eq!(
+            (s.exit, s.road.as_str(), s.meters, s.seconds),
+            (2, "Bd. Dacia", 40, 16)
+        );
+        assert_eq!(
+            (s.value.as_str(), s.unit),
+            ("40", navigation_distance::DistanceUnits::METERS.value())
+        );
         assert_eq!((s.arrival_seconds, s.eta.as_str()), (838, "20:57"));
-        assert_eq!(s.then, navigation_maneuver::NavigationType::TURN_NORMAL_LEFT.value());
+        assert_eq!(
+            s.then,
+            navigation_maneuver::NavigationType::TURN_NORMAL_LEFT.value()
+        );
         // NORMAL_LEFT=4; STRAIGHT=1 (recommended) + SLIGHT_RIGHT=3
         assert_eq!(s.lanes, [1 << 4, (1 << 1) | (1 << 3) | (1 << 17)]);
     }

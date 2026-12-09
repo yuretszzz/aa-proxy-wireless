@@ -5,9 +5,13 @@ use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
 use crate::nav::{reply_flags, Nav};
 use crate::overlay::{Codec, Overlay};
 use crate::patch::{log_services, Opts, Patcher};
-use crate::protos::ControlMessageType::MESSAGE_ENCAPSULATED_SSL;
+use crate::protos::ControlMessageType::{
+    MESSAGE_BYEBYE_REQUEST, MESSAGE_BYEBYE_RESPONSE, MESSAGE_ENCAPSULATED_SSL,
+};
+use crate::protos::{ByeByeReason, ByeByeRequest};
 use crate::{diag, tls, Result};
 use log::{debug, info, warn};
+use protobuf::Message;
 use rustls::Connection;
 use std::collections::hash_map::{Entry, HashMap};
 use std::io::ErrorKind::WouldBlock;
@@ -27,6 +31,8 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// A side silent for longer is reported with its TCP state.
 const STALL: Duration = Duration::from_secs(2);
 const SSL: [u8; 2] = (MESSAGE_ENCAPSULATED_SSL as u16).to_be_bytes();
+/// How long the phone has to answer the goodbye the proxy says for a vanished car.
+const BYE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
@@ -51,6 +57,10 @@ struct Side {
     out: Vec<u8>,
     sent: usize,
     rx_at: Instant,
+    /// Reached EOF or failed reading or writing.
+    closed: bool,
+    /// Sent a BYEBYE request or response: the session ends by the protocol.
+    bye: bool,
 }
 
 impl Side {
@@ -71,6 +81,8 @@ impl Side {
             out: Vec::with_capacity(2 * READ_CHUNK),
             sent: 0,
             rx_at: Instant::now(),
+            closed: false,
+            bye: false,
         })
     }
 
@@ -87,13 +99,19 @@ impl Side {
     fn read(&mut self) -> Result<bool> {
         self.inb.reserve(READ_CHUNK);
         match self.sock.try_read_buf(&mut self.inb) {
-            Ok(0) => Ok(false),
+            Ok(0) => {
+                self.closed = true;
+                Ok(false)
+            }
             Ok(_) => {
                 self.rx_at = Instant::now();
                 Ok(true)
             }
             Err(e) if e.kind() == WouldBlock => Ok(true),
-            Err(e) => Err(format!("{}: read: {e}", self.name).into()),
+            Err(e) => {
+                self.closed = true;
+                Err(format!("{}: read: {e}", self.name).into())
+            }
         }
     }
 
@@ -103,7 +121,10 @@ impl Side {
             match self.sock.try_write(&self.out[self.sent..]) {
                 Ok(n) => self.sent += n,
                 Err(e) if e.kind() == WouldBlock => break,
-                Err(e) => return Err(format!("{}: write: {e}", self.name).into()),
+                Err(e) => {
+                    self.closed = true;
+                    return Err(format!("{}: write: {e}", self.name).into());
+                }
             }
         }
         if self.sent == self.out.len() {
@@ -158,6 +179,8 @@ struct Rewriter {
     /// Channel -> (FIRST frame flags, max length, plaintext so far).
     asm: HashMap<u8, (u8, usize, Vec<u8>)>,
     diag: bool,
+    /// The car sent a BYEBYE request or response.
+    bye: bool,
 }
 
 impl Rewriter {
@@ -207,6 +230,7 @@ impl Rewriter {
         }
         let (flags, _, mut msg) = e.remove();
         if h.ch == 0 {
+            self.bye |= is_bye(&msg);
             car_control(&msg, self.diag)?;
             // Before patching: what the car itself declares (e.g. an instrument cluster navigation channel)
             log_services(&msg);
@@ -240,6 +264,12 @@ fn car_control(msg: &[u8], diag: bool) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+/// Whether a channel-0 message is a BYEBYE request or response.
+fn is_bye(msg: &[u8]) -> bool {
+    let id = msg.first_chunk().map(|b| u16::from_be_bytes(*b));
+    id == Some(MESSAGE_BYEBYE_REQUEST as u16) || id == Some(MESSAGE_BYEBYE_RESPONSE as u16)
 }
 
 /// Appends the plaintext of a frame payload to `out`.
@@ -395,10 +425,20 @@ fn pump(
                     // The HUD channel is the proxy's own: the phone talks to it, never to the car.
                     if rw.is_none() && nav.channel() == Some(h.ch) {
                         if let Some(reply) = nav.phone(h, plain)? {
-                            put(&mut src.tls, &mut src.out, h.ch, reply_flags(h.flags), 0, &reply)?;
+                            put(
+                                &mut src.tls,
+                                &mut src.out,
+                                h.ch,
+                                reply_flags(h.flags),
+                                0,
+                                &reply,
+                            )?;
                         }
                         pos += h.hlen + h.len;
                         continue;
+                    }
+                    if rw.is_none() && h.ch == 0 && h.flags & FIRST != 0 {
+                        src.bye |= is_bye(plain);
                     }
                     // Only the car side has a rewriter; the overlay sees both directions.
                     let fwd = match rw {
@@ -442,90 +482,157 @@ pub async fn run(
         patcher: Patcher::new(opts),
         asm: HashMap::new(),
         diag,
+        bye: false,
     };
     let mut ov = Overlay::new(codec);
     let mut nav = Nav::default();
     let mut plain = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    loop {
-        let rd = [car.can_read(&phone), phone.can_read(&car)];
-        // Readiness futures borrow the sockets immutably and are cancel-safe; so is Notified.
-        let (timed, poll) = tokio::select! {
-            r = car.sock.readable(), if rd[0] => r.map(|_| (false, false))?,
-            r = phone.sock.readable(), if rd[1] => r.map(|_| (false, false))?,
-            r = car.sock.writable(), if car.pending() > 0 => r.map(|_| (false, false))?,
-            r = phone.sock.writable(), if phone.pending() > 0 => r.map(|_| (false, false))?,
-            _ = tick.tick() => (true, true),
-            _ = ov.woken() => (false, true),
-        };
-        if timed {
-            let now = Instant::now();
-            let armed = [rd[0] && car.awaited(&phone), rd[1] && phone.awaited(&car)];
-            for (side, armed) in [(&mut car, armed[0]), (&mut phone, armed[1])] {
-                let silent = now - side.rx_at;
-                if !armed {
-                    side.rx_at = now;
-                } else if silent > TIMEOUT {
-                    return Err(format!("{}: no data for {}s", side.name, TIMEOUT.as_secs()).into());
-                } else if silent > STALL {
-                    warn!(
-                        "{}: silent for {} ms, pending={} {}",
-                        side.name,
-                        silent.as_millis(),
-                        side.pending(),
-                        diag::tcp_info(&side.sock)
-                            .as_deref()
-                            .unwrap_or("no TCP info")
-                    );
-                }
-            }
-        }
-        let car_eof = rd[0] && !car.read()?;
-        let phone_eof = rd[1] && !phone.read()?;
-        // Until neither side progresses: a stage change on one side can unblock the other.
+    let end: Result<()> = async {
         loop {
-            let c = pump(
-                &mut car,
-                &mut phone,
-                Some(&mut rw),
-                &mut ov,
-                &mut nav,
-                &mut plain,
-                diag,
-            )
-            .map_err(|e| format!("car: {e}"))?;
-            // Known once the car's ServiceDiscoveryResponse has passed, before the phone opens channels.
-            nav.set_channel(rw.patcher.nav());
-            nav.set_night(rw.patcher.night());
-            let p = pump(&mut phone, &mut car, None, &mut ov, &mut nav, &mut plain, diag)
-                .map_err(|e| format!("phone: {e}"))?;
-            if let Some(s) = nav.take_change() {
-                if diag {
-                    info!("nav: {}", s.summary());
-                }
-                ov.nav(s);
-            }
-            if !(c || p) {
-                break;
-            }
-        }
-        if poll {
-            ov.poll(Instant::now());
-            inject(&mut ov, &mut car, &mut phone)?;
-        }
-        car.flush()?;
-        phone.flush()?;
-        if car_eof || phone_eof {
-            let (closed, other) = if car_eof {
-                (&car, &mut phone)
-            } else {
-                (&phone, &mut car)
+            let rd = [car.can_read(&phone), phone.can_read(&car)];
+            // Readiness futures borrow the sockets immutably and are cancel-safe; so is Notified.
+            let (timed, poll) = tokio::select! {
+                r = car.sock.readable(), if rd[0] => r.map(|_| (false, false))?,
+                r = phone.sock.readable(), if rd[1] => r.map(|_| (false, false))?,
+                r = car.sock.writable(), if car.pending() > 0 => r.map(|_| (false, false))?,
+                r = phone.sock.writable(), if phone.pending() > 0 => r.map(|_| (false, false))?,
+                _ = tick.tick() => (true, true),
+                _ = ov.woken() => (false, true),
             };
-            // Best effort: deliver what the closed side sent last (e.g. BYEBYE).
-            if let Ok(Err(e)) = tokio::time::timeout(LINGER, other.drain()).await {
-                debug!("{}: final flush: {e}", other.name);
+            if timed {
+                let now = Instant::now();
+                let armed = [rd[0] && car.awaited(&phone), rd[1] && phone.awaited(&car)];
+                for (side, armed) in [(&mut car, armed[0]), (&mut phone, armed[1])] {
+                    let silent = now - side.rx_at;
+                    if !armed {
+                        side.rx_at = now;
+                    } else if silent > TIMEOUT {
+                        return Err(
+                            format!("{}: no data for {}s", side.name, TIMEOUT.as_secs()).into()
+                        );
+                    } else if silent > STALL {
+                        warn!(
+                            "{}: silent for {} ms, pending={} {}",
+                            side.name,
+                            silent.as_millis(),
+                            side.pending(),
+                            diag::tcp_info(&side.sock)
+                                .as_deref()
+                                .unwrap_or("no TCP info")
+                        );
+                    }
+                }
             }
-            return closed.eof(other);
+            let car_eof = rd[0] && !car.read()?;
+            let phone_eof = rd[1] && !phone.read()?;
+            // Until neither side progresses: a stage change on one side can unblock the other.
+            loop {
+                let c = pump(
+                    &mut car,
+                    &mut phone,
+                    Some(&mut rw),
+                    &mut ov,
+                    &mut nav,
+                    &mut plain,
+                    diag,
+                )
+                .map_err(|e| format!("car: {e}"))?;
+                // Known once the car's ServiceDiscoveryResponse has passed, before the phone opens channels.
+                nav.set_channel(rw.patcher.nav());
+                nav.set_night(rw.patcher.night());
+                let p = pump(
+                    &mut phone, &mut car, None, &mut ov, &mut nav, &mut plain, diag,
+                )
+                .map_err(|e| format!("phone: {e}"))?;
+                if let Some(s) = nav.take_change() {
+                    if diag {
+                        info!("nav: {}", s.summary());
+                    }
+                    ov.nav(s);
+                }
+                if !(c || p) {
+                    break;
+                }
+            }
+            if poll {
+                ov.poll(Instant::now());
+                inject(&mut ov, &mut car, &mut phone)?;
+            }
+            car.flush()?;
+            phone.flush()?;
+            if car_eof || phone_eof {
+                let (closed, other) = if car_eof {
+                    (&car, &mut phone)
+                } else {
+                    (&phone, &mut car)
+                };
+                // Best effort: deliver what the closed side sent last (e.g. BYEBYE).
+                if let Ok(Err(e)) = tokio::time::timeout(LINGER, other.drain()).await {
+                    debug!("{}: final flush: {e}", other.name);
+                }
+                return closed.eof(other);
+            }
+        }
+    }
+    .await;
+    // The car vanished without a goodbye (e.g. its Wi-Fi dropped with the ignition): say it to the phone as the car would,
+    // so that Android Auto ends the session cleanly rather than keeping a dead client that crashes its next session.
+    if car.stage == Stage::Ready
+        && phone.stage == Stage::Ready
+        && !phone.closed
+        && !phone.bye
+        && !rw.bye
+    {
+        bye(&mut phone, &mut plain).await;
+    }
+    end
+}
+
+/// Sends the phone a BYEBYE_REQUEST and waits up to [`BYE`] for its response; best effort.
+async fn bye(phone: &mut Side, plain: &mut Vec<u8>) {
+    match tokio::time::timeout(BYE, say_bye(phone, plain)).await {
+        Ok(Ok(true)) => info!("car gone: said goodbye to the phone, it answered"),
+        Ok(Ok(false)) => info!("car gone: said goodbye to the phone, it disconnected"),
+        Ok(Err(e)) => info!("car gone: goodbye to the phone failed: {e}"),
+        Err(_) => info!(
+            "car gone: said goodbye to the phone, no answer in {}s",
+            BYE.as_secs()
+        ),
+    }
+}
+
+/// True once the phone answers the goodbye, false if it disconnects first.
+async fn say_bye(phone: &mut Side, plain: &mut Vec<u8>) -> Result<bool> {
+    let mut req = ByeByeRequest::new();
+    req.set_reason(ByeByeReason::USER_SELECTION);
+    let mut msg = (MESSAGE_BYEBYE_REQUEST as u16).to_be_bytes().to_vec();
+    req.write_to_vec(&mut msg)?;
+    put(
+        &mut phone.tls,
+        &mut phone.out,
+        0,
+        ENCRYPTED | FIRST | LAST,
+        0,
+        &msg,
+    )?;
+    phone.drain().await?;
+    loop {
+        let mut pos = 0;
+        while let Some(h) = frame::parse(&phone.inb[pos..]) {
+            let payload = &phone.inb[pos + h.hlen..pos + h.hlen + h.len];
+            plain.clear();
+            // Every frame is decrypted: TLS records must be read in order.
+            open(&mut phone.tls, h.flags, payload, plain)?;
+            pos += h.hlen + h.len;
+            if h.ch == 0 && h.flags & FIRST != 0 && is_bye(plain) {
+                return Ok(true);
+            }
+        }
+        phone.inb.drain(..pos);
+        phone.sock.readable().await?;
+        if !phone.read()? {
+            return Ok(false);
         }
     }
 }
@@ -670,6 +777,87 @@ mod tests {
         proxy.join().unwrap().unwrap();
     }
 
+    /// A car that vanishes mid-session (its Wi-Fi gone with the ignition) is seen off for the phone with a BYEBYE.
+    #[test]
+    fn vanished_car_says_goodbye() {
+        use crate::protos::ControlMessageType::*;
+        use crate::protos::*;
+        use protobuf::Message;
+        let (car_peer, car) = pair();
+        let (phone_peer, phone) = pair();
+        let proxy =
+            thread::spawn(move || crate::run(phone, car, &certs(), Opts::default(), false, None));
+        let phone = thread::spawn(move || {
+            let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
+            assert_eq!(p.recv().1, VERSION_REQ);
+            p.send(0, FIRST | LAST, 0, VERSION_RESP);
+            p.handshake();
+            assert_eq!(p.recv().1, AUTH);
+            p.send(3, ENCRYPTED | FIRST | LAST, 0, b" pong");
+            // The car is gone: the proxy says goodbye in its name
+            let (h, m) = p.recv();
+            assert_eq!((h.ch, h.flags), (0, ENCRYPTED | FIRST | LAST));
+            assert_eq!(
+                u16::from_be_bytes([m[0], m[1]]),
+                MESSAGE_BYEBYE_REQUEST as u16
+            );
+            let req = ByeByeRequest::parse_from_bytes(&m[2..]).unwrap();
+            assert_eq!(req.reason(), ByeByeReason::USER_SELECTION);
+            // Video still in flight, then the answer
+            p.send(5, ENCRYPTED | FIRST | LAST, 0, b"  frame");
+            p.send(
+                0,
+                ENCRYPTED | FIRST | LAST,
+                0,
+                &(MESSAGE_BYEBYE_RESPONSE as u16).to_be_bytes(),
+            );
+        });
+
+        let mut c = Peer::new(car_peer, tls::client(&certs()).unwrap());
+        c.send(0, FIRST | LAST, 0, VERSION_REQ);
+        assert_eq!(c.recv().1, VERSION_RESP);
+        c.handshake();
+        c.send(0, FIRST | LAST, 0, AUTH);
+        assert_eq!(c.recv().1, b" pong");
+        drop(c);
+        proxy.join().unwrap().unwrap();
+        phone.join().unwrap();
+    }
+
+    /// The phone's own goodbye ends the session without a second one from the proxy.
+    #[test]
+    fn no_goodbye_after_phones_own() {
+        use crate::protos::ControlMessageType::*;
+        let (car_peer, car) = pair();
+        let (phone_peer, phone) = pair();
+        let proxy =
+            thread::spawn(move || crate::run(phone, car, &certs(), Opts::default(), false, None));
+        let phone = thread::spawn(move || {
+            let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
+            assert_eq!(p.recv().1, VERSION_REQ);
+            p.send(0, FIRST | LAST, 0, VERSION_RESP);
+            p.handshake();
+            assert_eq!(p.recv().1, AUTH);
+            let mut bye = (MESSAGE_BYEBYE_REQUEST as u16).to_be_bytes().to_vec();
+            bye.extend_from_slice(&[0x08, 0x01]);
+            p.send(0, ENCRYPTED | FIRST | LAST, 0, &bye);
+            // Nothing more from the proxy: the next read is EOF
+            let mut b = [0u8; 1];
+            assert_eq!(p.sock.read(&mut b).unwrap(), 0);
+        });
+
+        let mut c = Peer::new(car_peer, tls::client(&certs()).unwrap());
+        c.send(0, FIRST | LAST, 0, VERSION_REQ);
+        assert_eq!(c.recv().1, VERSION_RESP);
+        c.handshake();
+        c.send(0, FIRST | LAST, 0, AUTH);
+        let (h, _) = c.recv();
+        assert_eq!(h.ch, 0);
+        drop(c);
+        proxy.join().unwrap().unwrap();
+        phone.join().unwrap();
+    }
+
     /// The HUD channel is declared to the phone, answered by the proxy and never reaches the car.
     #[test]
     fn hud_channel_is_the_proxys() {
@@ -707,7 +895,10 @@ mod tests {
             p.send(2, ENCRYPTED | CONTROL | FIRST | LAST, 0, &m);
             let (h, r) = p.recv();
             assert_eq!((h.ch, h.flags), (2, ENCRYPTED | CONTROL | FIRST | LAST));
-            assert_eq!(u16::from_be_bytes([r[0], r[1]]), MESSAGE_CHANNEL_OPEN_RESPONSE as u16);
+            assert_eq!(
+                u16::from_be_bytes([r[0], r[1]]),
+                MESSAGE_CHANNEL_OPEN_RESPONSE as u16
+            );
             // Navigation data for the HUD, then a message for the car
             p.send(2, ENCRYPTED | FIRST | LAST, 0, b"\x80\x05\x08\x01\x10\x02");
             p.send(3, ENCRYPTED | FIRST | LAST, 0, b"\x00\x0bpong");
@@ -722,7 +913,9 @@ mod tests {
         let mut s = Service::new();
         s.set_id(1);
         sdr.services.push(s);
-        let mut m = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16).to_be_bytes().to_vec();
+        let mut m = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
+            .to_be_bytes()
+            .to_vec();
         sdr.write_to_vec(&mut m).unwrap();
         c.send(0, ENCRYPTED | FIRST | LAST, 0, &m);
         // Only the ch3 message arrives: nothing of the HUD channel reaches the car
@@ -779,6 +972,7 @@ mod tests {
             }),
             asm: HashMap::new(),
             diag: false,
+            bye: false,
         };
         let (mut src, mut dst) = (tls::server(&certs())?, tls::client(&certs())?);
         let mut ov = Overlay::new(None);
