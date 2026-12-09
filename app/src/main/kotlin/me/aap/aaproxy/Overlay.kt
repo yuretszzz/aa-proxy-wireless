@@ -38,6 +38,10 @@ object Overlay {
     @Volatile
     internal var app: Application? = null
 
+    // The app foreground on the car display, as the accessibility service (WindowProbe) reports it; null if unknown
+    @Volatile
+    var carApp: String? = null
+
     // Hide an image that was not composited in time
     private const val DRAW_WAIT_MS = 5_000L
     private const val MAX_SIDE = 4096

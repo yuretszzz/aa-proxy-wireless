@@ -55,6 +55,20 @@ class Prefs(
     var navHudDistance: Int
         get() = sp.getInt("navHudDistance", 500)
         set(v) = sp.edit { putInt("navHudDistance", v) }
+    var navHudSeconds: Int
+        get() = sp.getInt("navHudSeconds", 60)
+        set(v) = sp.edit { putInt("navHudSeconds", v) }
+
+    // Show the HUD only while the car screen shows one of these apps (needs the WindowProbe accessibility service)
+    var navHudOnlyApps by flag()
+    var navHudApps: Set<String>
+        get() = sp.getStringSet("navHudApps", setOf("me.aap.fermata.companion"))!!
+        set(v) = sp.edit { putStringSet("navHudApps", v) }
+
+    // Apps the accessibility service has seen foreground on the car screen (to offer them in settings)
+    var navHudSeenApps: Set<String>
+        get() = sp.getStringSet("navHudSeenApps", emptySet())!!
+        set(v) = sp.edit { putStringSet("navHudSeenApps", v) }
 
     // Where the hint sits, in percent of the free space: 0/0 is the top left corner (nearest a left-hand drive's driver)
     var navHudX: Int

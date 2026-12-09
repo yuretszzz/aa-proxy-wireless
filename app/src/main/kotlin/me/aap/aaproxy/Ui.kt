@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedIconButton
@@ -197,6 +198,23 @@ fun Percent(
             Slider(v.toFloat(), { set(it.roundToInt()) }, Modifier.weight(1f), valueRange = 0f..100f, steps = 99)
             OutlinedIconButton({ set(v + 1) }, enabled = v < 100) { Text("+", style = MaterialTheme.typography.titleLarge) }
         }
+    }
+}
+
+/** A checkbox row: a label with a checkbox, toggled by tapping the row. */
+@Composable
+fun CheckRow(
+    label: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(checked, role = Role.Checkbox) { onChange(it) },
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        Checkbox(checked, null)
     }
 }
 

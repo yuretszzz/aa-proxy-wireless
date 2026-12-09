@@ -255,6 +255,24 @@ class MainActivity : ComponentActivity() {
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         )
+                        var secs by remember { mutableStateOf(prefs.navHudSeconds.toString()) }
+                        OutlinedTextField(
+                            secs,
+                            { v ->
+                                if (v.length <= 4 && v.all(Char::isDigit)) {
+                                    secs = v
+                                    v.toIntOrNull()?.let {
+                                        prefs.navHudSeconds = it
+                                        NavHud.refresh()
+                                    }
+                                }
+                            },
+                            Modifier.fillMaxWidth(),
+                            label = { Text(stringResource(R.string.hud_seconds)) },
+                            supportingText = { Text(stringResource(R.string.hud_seconds_desc)) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        )
                         Toggle(stringResource(R.string.hud_street), stringResource(R.string.hud_street_desc), prefs::navHudStreet) {
                             NavHud.refresh()
                         }
@@ -275,6 +293,30 @@ class MainActivity : ComponentActivity() {
                         }
                         Toggle(stringResource(R.string.hud_keep), stringResource(R.string.hud_keep_desc), prefs::navHudKeep) {
                             NavHud.refresh()
+                        }
+                        var onlyApps by remember { mutableStateOf(prefs.navHudOnlyApps) }
+                        Toggle(stringResource(R.string.hud_apps), stringResource(R.string.hud_apps_desc), prefs::navHudOnlyApps) {
+                            onlyApps = prefs.navHudOnlyApps
+                            NavHud.refresh()
+                        }
+                        if (onlyApps) {
+                            // Companion is always offered; plus whatever the probe has seen on the car screen
+                            val pm = packageManager
+                            val candidates = (setOf("me.aap.fermata.companion") + prefs.navHudSeenApps).sorted()
+                            if (!WindowProbe.isEnabled(this@MainActivity)) {
+                                Hint(stringResource(R.string.hud_apps_service))
+                            }
+                            var chosen by remember { mutableStateOf(prefs.navHudApps) }
+                            for (pkg in candidates) {
+                                val label =
+                                    runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }
+                                        .getOrDefault(pkg)
+                                CheckRow(label, pkg in chosen) { on ->
+                                    chosen = if (on) chosen + pkg else chosen - pkg
+                                    prefs.navHudApps = chosen
+                                    NavHud.refresh()
+                                }
+                            }
                         }
                     }
                     Hint(stringResource(R.string.changes_hint))

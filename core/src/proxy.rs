@@ -484,6 +484,7 @@ pub async fn run(
         diag,
         bye: false,
     };
+    rw.patcher.set_diag(diag);
     let mut ov = Overlay::new(codec);
     let mut nav = Nav::default();
     let mut plain = Vec::new();

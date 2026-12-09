@@ -122,7 +122,15 @@ object NavHud {
         val prefs = Prefs(app)
         val s = state
         if (!prefs.navHud || !prefs.navHudShow || s == null || !s.active) return hide()
-        if (s.meters !in 0..prefs.navHudDistance) {
+        // Only over chosen apps: hide unless the car screen shows one of them. Falls open if the service is off.
+        if (prefs.navHudOnlyApps && WindowProbe.connected) {
+            val car = Overlay.carApp
+            if (car != null && car !in prefs.navHudApps) return hide()
+        }
+        // Primary: time to the maneuver (adapts to speed, so it warns earlier on the highway). Distance is a floor:
+        // the hint always appears near the turn, even when stopped (large time) or when the car sends no time.
+        val near = s.seconds in 1..prefs.navHudSeconds || s.meters in 0..prefs.navHudDistance
+        if (!near) {
             if (!prefs.navHudKeep) return hide()
             // Every switch of the overlay makes Android Auto flash its navigation full screen, so between maneuvers
             // the transcoder keeps running with a blank image until the route ends

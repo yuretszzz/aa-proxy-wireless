@@ -54,6 +54,11 @@ pub struct Patcher {
     nav: Option<u8>,
     /// The car's last night mode report (`SENSOR_NIGHT_MODE`), for the HUD's colors.
     night: Option<bool>,
+    /// The car's last speed (speed_e3 = m/s * 1000); kept for the log and possible future use.
+    speed: Option<i32>,
+    /// Last speed written to the log, to avoid spamming on every batch.
+    speed_logged: i32,
+    diag: bool,
 }
 
 impl Patcher {
@@ -63,7 +68,19 @@ impl Patcher {
             sensor: None,
             nav: None,
             night: None,
+            speed: None,
+            speed_logged: i32::MIN,
+            diag: false,
         }
+    }
+
+    pub fn set_diag(&mut self, diag: bool) {
+        self.diag = diag;
+    }
+
+    /// The car's last known speed in m/s, if it reports SENSOR_SPEED.
+    pub fn speed(&self) -> Option<f32> {
+        self.speed.map(|e3| e3 as f32 / 1000.0)
     }
 
     pub fn nav(&self) -> Option<u8> {
@@ -118,10 +135,26 @@ impl Patcher {
                 })
             }
             ch if ch != 0 && id == SENSOR_MESSAGE_BATCH as u16 => {
-                if self.opts.nav_hud {
+                if self.opts.nav_hud || self.diag {
                     if let Ok(b) = SensorBatch::parse_from_bytes(&msg[2..]) {
                         if let Some(n) = b.night_mode_data.last() {
                             self.night = Some(n.night_mode());
+                        }
+                        if let Some(sp) = b.speed_data.last() {
+                            self.speed = Some(sp.speed_e3());
+                            // Log only on a real change (>= ~1.8 km/h) so it does not flood
+                            if self.diag && (sp.speed_e3() - self.speed_logged).abs() >= 500 {
+                                self.speed_logged = sp.speed_e3();
+                                info!(
+                                    "car: speed {:.0} km/h{}",
+                                    sp.speed_e3() as f32 * 0.0036,
+                                    if sp.cruise_engaged() {
+                                        format!(" (cruise {:.0})", sp.cruise_set_speed() as f32 * 0.0036)
+                                    } else {
+                                        String::new()
+                                    }
+                                );
+                            }
                         }
                     }
                 }
