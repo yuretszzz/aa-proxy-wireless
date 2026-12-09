@@ -47,9 +47,13 @@ object Diag {
             val log = logs(ctx).apply { mkdirs() }.resolve("aaproxy.log")
             // Resume after the last captured line: a process restart neither duplicates nor loses lines
             val since = log.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
+            // Only this process: with READ_LOGS (granted for the report) logcat would capture the whole device
+            // and the rotating 8 MB would hold under a minute
             logcat =
                 ProcessBuilder(
                     "logcat",
+                    "--pid",
+                    android.os.Process.myPid().toString(),
                     "-v",
                     "threadtime",
                     "-T",

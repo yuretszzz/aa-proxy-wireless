@@ -184,9 +184,49 @@ pub fn log_services(msg: &[u8]) {
         return;
     }
     match ServiceDiscoveryResponse::parse_from_bytes(&msg[2..]) {
-        Ok(sdr) => info!("car: services {}", services(&sdr)),
+        Ok(sdr) => {
+            info!("car: identity {}", identity(&sdr));
+            info!("car: services {}", services(&sdr));
+        }
         Err(e) => warn!("car: ServiceDiscoveryResponse parse failed: {e}"),
     }
+}
+
+/// Who the car says it is (before the developer-mode patch renames the head unit); the vehicle id only as present or not.
+fn identity(sdr: &ServiceDiscoveryResponse) -> String {
+    let mut out = Vec::new();
+    let mut add = |k: &str, v: Option<&str>| {
+        if let Some(v) = v.filter(|v| !v.is_empty()) {
+            out.push(format!("{k}={v:?}"));
+        }
+    };
+    add("display_name", sdr.display_name.as_deref());
+    add("make", sdr.make.as_deref());
+    add("model", sdr.model.as_deref());
+    add("year", sdr.year.as_deref());
+    add("hu_make", sdr.head_unit_make.as_deref());
+    add("hu_model", sdr.head_unit_model.as_deref());
+    add("hu_build", sdr.head_unit_software_build.as_deref());
+    add("hu_version", sdr.head_unit_software_version.as_deref());
+    if let Some(i) = sdr.headunit_info.as_ref() {
+        add("info.make", i.make.as_deref());
+        add("info.model", i.model.as_deref());
+        add("info.year", i.year.as_deref());
+        add("info.hu_make", i.head_unit_make.as_deref());
+        add("info.hu_model", i.head_unit_model.as_deref());
+        add("info.hu_build", i.head_unit_software_build.as_deref());
+        add("info.hu_version", i.head_unit_software_version.as_deref());
+    }
+    let id = sdr.vehicle_id.is_some()
+        || sdr
+            .headunit_info
+            .as_ref()
+            .is_some_and(|i| i.vehicle_id.is_some());
+    if let Some(p) = sdr.driver_position {
+        out.push(format!("driver={:?}", p.enum_value_or_default()));
+    }
+    out.push(format!("vehicle_id={}", if id { "set" } else { "none" }));
+    out.join(" ")
 }
 
 fn services(sdr: &ServiceDiscoveryResponse) -> String {
@@ -529,6 +569,18 @@ mod tests {
         i.set_colour_depth_bits(16);
         r.services.push(nav);
         assert!(services(&r).ends_with(", 8:NAVIGATION_STATUS(IMAGE every 500ms 256x256x16bit)"));
+        r.set_head_unit_make("Maker".into());
+        r.set_vehicle_id("secret-vin".into());
+        r.headunit_info
+            .mut_or_insert_default()
+            .set_head_unit_model("HU-1".into());
+        let id = identity(&r);
+        assert!(id.contains("hu_make=\"Maker\""), "{id}");
+        assert!(id.contains("info.hu_model=\"HU-1\""), "{id}");
+        assert!(
+            id.ends_with("vehicle_id=set") && !id.contains("secret"),
+            "{id}"
+        );
         // Not a ServiceDiscoveryResponse, too short: ignored
         log_services(&frame(SENSOR_MESSAGE_BATCH as u16, &SensorBatch::new()));
         log_services(&[0]);
