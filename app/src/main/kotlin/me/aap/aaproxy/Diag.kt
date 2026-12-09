@@ -1,10 +1,12 @@
 package me.aap.aaproxy
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
@@ -81,11 +83,23 @@ object Diag {
             val chooser =
                 try {
                     val zip = report(ctx)
+                    // Outside the lock: Android 13+ asks the user before handing over the device log
+                    val device = runCatching { deviceLog(ctx) }.getOrElse { "failed: $it" }
                     synchronized(this@Diag) {
                         val tmp = File(zip.parentFile!!.apply { mkdirs() }, "${zip.name}.tmp")
                         ZipOutputStream(tmp.outputStream()).use { z ->
                             z.putNextEntry(ZipEntry("info.txt"))
                             z.write(info(ctx).encodeToByteArray())
+                            if (device == null) {
+                                z.write(
+                                    ("device log: not included; to add Android Auto's lines and crashes, once: " +
+                                        "adb shell pm grant ${ctx.packageName} android.permission.READ_LOGS\n").encodeToByteArray(),
+                                )
+                            } else {
+                                z.write("device log: device/android_auto.txt\n".encodeToByteArray())
+                                z.putNextEntry(ZipEntry("device/android_auto.txt"))
+                                z.write(device.encodeToByteArray())
+                            }
                             logs(ctx).listFiles()?.forEach { f ->
                                 z.putNextEntry(ZipEntry("logs/${f.name}"))
                                 f.inputStream().use { it.copyTo(z) }
@@ -121,6 +135,41 @@ object Diag {
     }
 
     private fun logs(ctx: Context) = File(ctx.filesDir, "logs")
+
+    // Android Auto's own tags and any line naming its processes (crashes, process starts and deaths)
+    private val AA_LINE = Regex("""^\S+ \S+\s+\d+\s+\d+ [VDIWEF] (GH|CAR)\.|gearhead""")
+
+    /**
+     * With READ_LOGS: from the device's log buffers, the crash buffer whole (it outlives the ~8 minutes of the main one)
+     * and Android Auto's lines from the rest. Null without the permission. Android 13+ asks the user each time;
+     * declined, logcat yields only this app's lines and the result is nearly empty.
+     */
+    private fun deviceLog(ctx: Context): String? {
+        if (ctx.checkSelfPermission(Manifest.permission.READ_LOGS) != PackageManager.PERMISSION_GRANTED) return null
+        val raw = File(ctx.cacheDir, "reports/device.log").apply { parentFile!!.mkdirs() }
+        try {
+            val p =
+                ProcessBuilder("logcat", "-d", "-b", "main,system,crash", "-v", "threadtime")
+                    .redirectOutput(raw)
+                    .redirectError(DEV_NULL)
+                    .start()
+            if (!p.waitFor(2, TimeUnit.MINUTES)) p.destroy()
+            var crash = false
+            return buildString {
+                raw.forEachLine { l ->
+                    // "--------- beginning of crash", "--------- switch to main"
+                    if (l.startsWith("--------- ")) {
+                        crash = l.endsWith(" crash")
+                        appendLine(l)
+                    } else if (crash || AA_LINE.containsMatchIn(l)) {
+                        appendLine(l)
+                    }
+                }
+            }
+        } finally {
+            raw.delete()
+        }
+    }
 
     private fun report(ctx: Context) = File(ctx.cacheDir, "reports/aaproxy-report.zip")
 
