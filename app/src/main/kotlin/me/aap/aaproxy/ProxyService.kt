@@ -331,7 +331,9 @@ class ProxyService : Service() {
                     ParcelFileDescriptor.adoptFd(phoneFd).close()
                     throw e
                 }
-            Native.run(phoneFd, carFd, certs.path, prefs.dpi, prefs.flags, if (Diag.on) 1 else 0)
+            // The identity preset only in test sessions: the car keeps its own name
+            val flags = prefs.flags or if (test != null) prefs.testIdentity shl Native.IDENTITY_SHIFT else 0
+            Native.run(phoneFd, carFd, certs.path, prefs.dpi, flags, if (Diag.on) 1 else 0)
         } finally {
             // A grace elapsing between here and run()'s exit would replace the error status with "Stopped"
             handler.removeCallbacks(stopSoon)

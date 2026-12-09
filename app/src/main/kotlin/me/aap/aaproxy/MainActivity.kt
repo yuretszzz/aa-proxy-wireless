@@ -51,12 +51,14 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -369,6 +371,22 @@ class MainActivity : ComponentActivity() {
                         supportingText = { Text(stringResource(R.string.test_hu_desc)) },
                         singleLine = true,
                     )
+                    Hint(stringResource(R.string.test_identity))
+                    var identity by remember { mutableIntStateOf(prefs.testIdentity) }
+                    Column(Modifier.selectableGroup()) {
+                        stringArrayResource(R.array.test_identities).forEachIndexed { i, name ->
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 40.dp).selectable(identity == i, role = Role.RadioButton) {
+                                    identity = i
+                                    prefs.testIdentity = i
+                                },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RadioButton(identity == i, null)
+                                Text(name, Modifier.padding(start = 12.dp))
+                            }
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilledTonalButton({ ProxyService.startTest(applicationContext, target) }) {
                             Text(stringResource(R.string.test_start))

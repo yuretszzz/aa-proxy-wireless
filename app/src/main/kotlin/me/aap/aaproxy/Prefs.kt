@@ -35,6 +35,11 @@ class Prefs(
     var testHeadUnit: String
         get() = sp.getString("testHeadUnit", null) ?: "127.0.0.1:5000"
         set(v) = sp.edit { putString("testHeadUnit", v) }
+
+    // Who a test session presents the head unit as (core PRESETS): 0 as is, 1 RAV4, 2 RAV4 car only, 3 RAV4 head unit only
+    var testIdentity: Int
+        get() = sp.getInt("testIdentity", 0)
+        set(v) = sp.edit { putInt("testIdentity", v) }
     var dpi: Int
         get() = sp.getInt("dpi", 0)
         set(v) = sp.edit { putInt("dpi", v) }

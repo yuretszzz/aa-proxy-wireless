@@ -43,6 +43,13 @@
 	<string name="test_hu">Test head unit (host:port)</string>
 	<string name="test_hu_desc">For development: one session against a head unit emulator instead of the car, without Bluetooth and Wi-Fi. With the desktop head unit: adb reverse tcp:5000 tcp:5000 and a relay between ports 5000 and 5277 on the computer.</string>
 	<string name="test_start">Start test session</string>
+	<string name="test_identity">Test session: present the head unit to Android Auto as</string>
+	<string-array name="test_identities">
+		<item>As is</item>
+		<item>RAV4 (Toyota car, Panasonic head unit)</item>
+		<item>Toyota car, head unit as is</item>
+		<item>Car as is, Panasonic head unit</item>
+	</string-array>
 	<string name="test_stop">Stop</string>
 
 	<string name="hud">Navigation hints over video</string>

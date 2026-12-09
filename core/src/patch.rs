@@ -15,6 +15,9 @@ pub const FLAG_DEVELOPER_MODE: i32 = 4;
 pub const FLAG_NAV_HUD: i32 = 8;
 /// Tell the phone the head unit speaks protocol 1.7, so Google Maps sends the rich nav data (ETA, lanes, next turn).
 pub const FLAG_PROTO_17: i32 = 32;
+/// Test sessions only: bits 8..11 pick an identity preset ([`PRESETS`]) the head unit is presented as, to find which fields
+/// make Android Auto take its developer head unit paths (the reconnect crash).
+pub const IDENTITY_SHIFT: i32 = 8;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -30,6 +33,8 @@ pub struct Opts {
     pub proto_17: bool,
     /// Declare a navigation status channel to the phone for the HUD (`nav`).
     pub nav_hud: bool,
+    /// Identity preset (index into [`PRESETS`], 0 = as is); applied after developer mode.
+    pub identity: u8,
 }
 
 impl Opts {
@@ -42,6 +47,7 @@ impl Opts {
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
             proto_17: flags & FLAG_PROTO_17 != 0,
             nav_hud: flags & FLAG_NAV_HUD != 0,
+            identity: ((flags >> IDENTITY_SHIFT) & 0xf) as u8,
         }
     }
 }
@@ -105,6 +111,7 @@ impl Patcher {
                     || o.video_in_motion
                     || o.developer_mode
                     || o.nav_hud
+                    || o.identity != 0
             }
             ch => self.sensor == Some(ch),
         }
@@ -430,6 +437,71 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
         }
     }
 
+    if let Some(p) = PRESETS
+        .get(usize::from(o.identity))
+        .filter(|_| o.identity != 0)
+    {
+        changed |= present_as(p, sdr);
+    }
+
+    changed
+}
+
+/// Who the head unit is presented as: the car (make/model/year) and the head unit itself (hu_*); None leaves a field.
+pub struct Preset {
+    pub car: Option<(&'static str, &'static str, &'static str)>,
+    pub hu: Option<(&'static str, &'static str, &'static str, &'static str)>,
+}
+
+/// The RAV4 2023's own identity (log 09.12.2026), whole or split, to tell which half the crash follows.
+const RAV4_CAR: (&str, &str, &str) = ("Toyota", "8614042L10", "2022");
+const RAV4_HU: (&str, &str, &str, &str) = ("Panasonic", "T1", "multi", "2202");
+pub const PRESETS: [Preset; 4] = [
+    Preset {
+        car: None,
+        hu: None,
+    },
+    Preset {
+        car: Some(RAV4_CAR),
+        hu: Some(RAV4_HU),
+    },
+    Preset {
+        car: Some(RAV4_CAR),
+        hu: None,
+    },
+    Preset {
+        car: None,
+        hu: Some(RAV4_HU),
+    },
+];
+
+fn present_as(p: &Preset, sdr: &mut ServiceDiscoveryResponse) -> bool {
+    let mut changed = false;
+    if let Some((make, model, year)) = p.car {
+        changed |= put(&mut sdr.make, make.into())
+            | put(&mut sdr.model, model.into())
+            | put(&mut sdr.year, year.into());
+        if let Some(i) = sdr.headunit_info.as_mut() {
+            changed |= put(&mut i.make, make.into())
+                | put(&mut i.model, model.into())
+                | put(&mut i.year, year.into());
+        }
+    }
+    if let Some((make, model, build, version)) = p.hu {
+        changed |= put(&mut sdr.head_unit_make, make.into())
+            | put(&mut sdr.head_unit_model, model.into())
+            | put(&mut sdr.head_unit_software_build, build.into())
+            | put(&mut sdr.head_unit_software_version, version.into());
+        if let Some(i) = sdr.headunit_info.as_mut() {
+            changed |= put(&mut i.head_unit_make, make.into())
+                | put(&mut i.head_unit_model, model.into())
+                | put(&mut i.head_unit_software_build, build.into())
+                | put(&mut i.head_unit_software_version, version.into());
+        }
+    }
+    if changed {
+        info!("patch: test identity {}", identity(sdr));
+    }
     changed
 }
 
@@ -757,6 +829,42 @@ mod tests {
             (DHU_MAKE, DHU_MODEL, DHU_MAKE, DHU_MODEL)
         );
         assert_eq!(sensor_types(&r).len(), 3);
+    }
+
+    #[test]
+    fn identity_presets() {
+        assert_eq!(
+            Opts::from_flags(0, 2 << IDENTITY_SHIFT | FLAG_DEVELOPER_MODE).identity,
+            2
+        );
+        let preset = |identity| {
+            run(Opts {
+                developer_mode: true,
+                identity,
+                ..Default::default()
+            })
+            .1
+        };
+        // Whole RAV4, over developer mode
+        let r = preset(1);
+        assert_eq!((r.make(), r.model(), r.year()), RAV4_CAR);
+        assert_eq!(
+            (r.head_unit_make(), r.head_unit_model()),
+            ("Panasonic", "T1")
+        );
+        let i = &r.headunit_info;
+        assert_eq!(
+            (i.make(), i.head_unit_make(), i.head_unit_software_version()),
+            ("Toyota", "Panasonic", "2202")
+        );
+        // Car only: the head unit stays the DHU
+        let r = preset(2);
+        assert_eq!((r.make(), r.head_unit_make()), ("Toyota", DHU_MAKE));
+        // Head unit only: the car stays the DHU
+        let r = preset(3);
+        assert_eq!((r.make(), r.head_unit_model()), (DHU_MAKE, "T1"));
+        // Out of range: as is
+        assert_eq!(preset(9).make(), DHU_MAKE);
     }
 
     #[test]
