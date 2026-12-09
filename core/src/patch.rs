@@ -15,6 +15,8 @@ pub const FLAG_DEVELOPER_MODE: i32 = 4;
 pub const FLAG_NAV_HUD: i32 = 8;
 /// With developer mode: present as "Google/Emulator" instead of "Google/Desktop Head Unit" (avoids AA's crashy DHU paths).
 pub const FLAG_DEV_EMULATOR: i32 = 16;
+/// Tell the phone the head unit speaks protocol 1.7, so Google Maps sends the rich nav data (ETA, lanes, next turn).
+pub const FLAG_PROTO_17: i32 = 32;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -29,6 +31,8 @@ pub struct Opts {
     pub developer_mode: bool,
     /// With developer mode: use model "Emulator" instead of "Desktop Head Unit".
     pub dev_emulator: bool,
+    /// Rewrite the car's VersionRequest to 1.7 towards the phone (experimental).
+    pub proto_17: bool,
     /// Declare a navigation status channel to the phone for the HUD (`nav`).
     pub nav_hud: bool,
 }
@@ -42,6 +46,7 @@ impl Opts {
             video_in_motion: flags & FLAG_VIDEO_IN_MOTION != 0,
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
             dev_emulator: flags & FLAG_DEV_EMULATOR != 0,
+            proto_17: flags & FLAG_PROTO_17 != 0,
             nav_hud: flags & FLAG_NAV_HUD != 0,
         }
     }
@@ -89,6 +94,11 @@ impl Patcher {
     /// The car's guidance audio channels, known after its service discovery.
     pub fn guidance(&self) -> &[u8] {
         &self.guidance
+    }
+
+    /// Whether to tell the phone the head unit is protocol 1.7.
+    pub fn proto_17(&self) -> bool {
+        self.opts.proto_17
     }
 
     pub fn nav(&self) -> Option<u8> {
@@ -670,6 +680,7 @@ mod tests {
             }
         );
         assert!(Opts::from_flags(0, FLAG_DEV_EMULATOR).dev_emulator);
+        assert!(Opts::from_flags(0, FLAG_PROTO_17).proto_17);
     }
 
     #[test]

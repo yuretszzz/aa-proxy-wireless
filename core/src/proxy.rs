@@ -379,7 +379,18 @@ fn pump(
                         be16(payload, 4)
                     );
                 }
-                dst.out.extend_from_slice(frame);
+                // Experimental: claim protocol 1.7 to the phone so Maps sends ETA/lanes/next turn (real HU may be 1.5).
+                let spoof = rw.as_ref().is_some_and(|r| r.patcher.proto_17());
+                if spoof && payload.len() >= 6 && payload[2] == 0 && payload[3] == 1 {
+                    let mut f = frame.to_vec();
+                    let off = h.hlen + 4; // payload = [msg_id(2), major(2), minor(2)]
+                    f[off] = 0;
+                    f[off + 1] = 7;
+                    info!("version: told the phone the head unit is 1.7");
+                    dst.out.extend_from_slice(&f);
+                } else {
+                    dst.out.extend_from_slice(frame);
+                }
                 src.stage = Stage::Wait;
                 dst.stage = Stage::Response;
             }

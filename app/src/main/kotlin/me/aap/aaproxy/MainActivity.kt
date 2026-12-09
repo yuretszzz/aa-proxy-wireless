@@ -9,6 +9,7 @@ import android.companion.AssociationRequest
 import android.companion.BluetoothDeviceFilter
 import android.companion.CompanionDeviceManager
 import android.companion.ObservingDevicePresenceRequest
+import android.content.Intent
 import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.os.Build.VERSION.SDK_INT
@@ -78,6 +79,19 @@ class MainActivity : ComponentActivity() {
 
     private val perms = registerForActivityResult(RequestMultiplePermissions()) { refresh() }
     private val pending = registerForActivityResult(StartIntentSenderForResult()) {}
+
+    private fun openAccessibilitySettings() {
+        runCatching { startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+    }
+
+    /** Opens the phone's Android Auto settings; on a phone, launching the app shows exactly that screen. */
+    private fun openAndroidAutoSettings() {
+        val aa = "com.google.android.projection.gearhead"
+        val i = packageManager.getLaunchIntentForPackage(aa)
+            ?: Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(android.net.Uri.parse("package:$aa"))
+        runCatching { startActivity(i) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -303,6 +317,9 @@ class MainActivity : ComponentActivity() {
                             if (!WindowProbe.isEnabled(this@MainActivity)) {
                                 Hint(stringResource(R.string.hud_apps_service))
                             }
+                            OutlinedButton({ openAccessibilitySettings() }) {
+                                Text(stringResource(R.string.open_accessibility))
+                            }
                             // Companion is always offered; plus whatever the probe has seen on the car screen.
                             // Resolve labels once (PackageManager I/O must not run on every recomposition).
                             val labels =
@@ -336,6 +353,10 @@ class MainActivity : ComponentActivity() {
                         lifecycleScope.launch(Dispatchers.IO) { Diag.update(applicationContext) }
                     }
                     Hint(stringResource(R.string.diag_bt))
+                    OutlinedButton({ openAndroidAutoSettings() }) {
+                        Text(stringResource(R.string.open_aa))
+                    }
+                    Toggle(stringResource(R.string.proto17), stringResource(R.string.proto17_desc), prefs::proto17)
                     var target by remember { mutableStateOf(prefs.testHeadUnit) }
                     OutlinedTextField(
                         target,

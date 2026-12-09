@@ -42,6 +42,7 @@ class Prefs(
     var videoInMotion by flag()
     var developerMode by flag(true)
     var devEmulator by flag()
+    var proto17 by flag()
 
     // Navigation hints over the car's video (NavHud): the channel (settings), whether shown now (the notification's
     // Show/Hide hints; set on when the feature is turned on), and how
@@ -86,6 +87,7 @@ class Prefs(
                 (if (videoInMotion) Native.FLAG_VIDEO_IN_MOTION else 0) or
                 (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0) or
                 (if (developerMode && devEmulator) Native.FLAG_DEV_EMULATOR else 0) or
+                (if (proto17) Native.FLAG_PROTO_17 else 0) or
                 (if (navHud) Native.FLAG_NAV_HUD else 0)
 
     private fun flag(default: Boolean = false) =
