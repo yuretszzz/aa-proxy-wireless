@@ -5,6 +5,7 @@ include!(concat!(env!("OUT_DIR"), "/protos/mod.rs"));
 
 mod diag;
 mod frame;
+mod guidance;
 mod h264;
 pub mod nav;
 #[cfg(target_os = "android")]

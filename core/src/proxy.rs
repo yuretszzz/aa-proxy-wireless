@@ -2,6 +2,7 @@
 // Ported from aa-proxy-rs mitm.rs proxy() (Copyright (C) Mariusz Białończyk and aa-proxy-rs contributors), GPL-2.0-only.
 
 use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
+use crate::guidance::Guidance;
 use crate::nav::{reply_flags, Nav};
 use crate::overlay::{Codec, Overlay};
 use crate::patch::{log_services, Opts, Patcher};
@@ -349,6 +350,7 @@ fn pump(
     mut rw: Option<&mut Rewriter>,
     ov: &mut Overlay,
     nav: &mut Nav,
+    guid: &mut Guidance,
     plain: &mut Vec<u8>,
     diag: bool,
 ) -> Result<bool> {
@@ -440,6 +442,10 @@ fn pump(
                     if rw.is_none() && h.ch == 0 && h.flags & FIRST != 0 {
                         src.bye |= is_bye(plain);
                     }
+                    // Phone->car voice prompts on the guidance audio channel (diagnostic)
+                    if rw.is_none() && guid.is_channel(h.ch) {
+                        guid.frame(Instant::now(), h.len);
+                    }
                     // Only the car side has a rewriter; the overlay sees both directions.
                     let fwd = match rw {
                         Some(_) => ov.car(h.ch, plain),
@@ -487,6 +493,7 @@ pub async fn run(
     rw.patcher.set_diag(diag);
     let mut ov = Overlay::new(codec);
     let mut nav = Nav::default();
+    let mut guid = Guidance::default();
     let mut plain = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let end: Result<()> = async {
@@ -535,6 +542,7 @@ pub async fn run(
                     Some(&mut rw),
                     &mut ov,
                     &mut nav,
+                    &mut guid,
                     &mut plain,
                     diag,
                 )
@@ -542,8 +550,9 @@ pub async fn run(
                 // Known once the car's ServiceDiscoveryResponse has passed, before the phone opens channels.
                 nav.set_channel(rw.patcher.nav());
                 nav.set_night(rw.patcher.night());
+                guid.set_channels(rw.patcher.guidance());
                 let p = pump(
-                    &mut phone, &mut car, None, &mut ov, &mut nav, &mut plain, diag,
+                    &mut phone, &mut car, None, &mut ov, &mut nav, &mut guid, &mut plain, diag,
                 )
                 .map_err(|e| format!("phone: {e}"))?;
                 if let Some(s) = nav.take_change() {
@@ -557,7 +566,11 @@ pub async fn run(
                 }
             }
             if poll {
-                ov.poll(Instant::now());
+                let now = Instant::now();
+                ov.poll(now);
+                if diag {
+                    guid.poll(now);
+                }
                 inject(&mut ov, &mut car, &mut phone)?;
             }
             car.flush()?;

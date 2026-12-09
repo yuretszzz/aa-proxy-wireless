@@ -59,6 +59,8 @@ pub struct Patcher {
     /// Last speed written to the log, to avoid spamming on every batch.
     speed_logged: i32,
     diag: bool,
+    /// The car's guidance audio channels (where the phone streams voice prompts); for the guidance detector.
+    guidance: Vec<u8>,
 }
 
 impl Patcher {
@@ -71,6 +73,7 @@ impl Patcher {
             speed: None,
             speed_logged: i32::MIN,
             diag: false,
+            guidance: Vec::new(),
         }
     }
 
@@ -81,6 +84,11 @@ impl Patcher {
     /// The car's last known speed in m/s, if it reports SENSOR_SPEED.
     pub fn speed(&self) -> Option<f32> {
         self.speed.map(|e3| e3 as f32 / 1000.0)
+    }
+
+    /// The car's guidance audio channels, known after its service discovery.
+    pub fn guidance(&self) -> &[u8] {
+        &self.guidance
     }
 
     pub fn nav(&self) -> Option<u8> {
@@ -117,9 +125,28 @@ impl Patcher {
         let id = u16::from_be_bytes(id);
         match channel {
             0 if id == MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 => {
-                let (opts, sensor, nav) = (self.opts, &mut self.sensor, &mut self.nav);
+                let (opts, sensor, nav, guidance, diag) = (
+                    self.opts,
+                    &mut self.sensor,
+                    &mut self.nav,
+                    &mut self.guidance,
+                    self.diag,
+                );
                 apply(msg, |sdr: &mut ServiceDiscoveryResponse| {
                     let changed = patch_sdr(opts, sensor, sdr);
+                    if opts.nav_hud || diag {
+                        // Guidance audio channels: the phone streams Google Maps' voice prompts here
+                        *guidance = sdr
+                            .services
+                            .iter()
+                            .filter(|s| {
+                                s.media_sink_service.as_ref().is_some_and(|m| {
+                                    m.audio_type() == AudioStreamType::AUDIO_STREAM_GUIDANCE
+                                })
+                            })
+                            .filter_map(|s| u8::try_from(s.id()).ok())
+                            .collect();
+                    }
                     if opts.nav_hud {
                         *nav = crate::nav::declare(sdr);
                         // The HUD follows the car's night mode: sensor batches must be seen
@@ -149,7 +176,10 @@ impl Patcher {
                                     "car: speed {:.0} km/h{}",
                                     sp.speed_e3() as f32 * 0.0036,
                                     if sp.cruise_engaged() {
-                                        format!(" (cruise {:.0})", sp.cruise_set_speed() as f32 * 0.0036)
+                                        format!(
+                                            " (cruise {:.0})",
+                                            sp.cruise_set_speed() as f32 * 0.0036
+                                        )
                                     } else {
                                         String::new()
                                     }
@@ -158,8 +188,9 @@ impl Patcher {
                         }
                     }
                 }
-                if self.opts.video_in_motion {
-                    apply(msg, patch_batch)
+                if self.opts.no_tap_restriction || self.opts.video_in_motion {
+                    let full = self.opts.video_in_motion;
+                    apply(msg, |b: &mut SensorBatch| patch_batch(b, full))
                 } else {
                     Ok(false)
                 }
@@ -384,23 +415,19 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
             .sensor_source_service
             .as_mut()
             .expect("non-empty sensors");
-        let len = src.sensors.len();
-        if o.no_tap_restriction {
-            src.sensors.retain(|s| s.sensor_type() != SENSOR_SPEED);
-            if src.sensors.len() != len {
-                info!("patch: tap restriction removed (SENSOR_SPEED stripped)");
-                changed = true;
-            }
+        if o.no_tap_restriction || o.video_in_motion {
+            // SENSOR_SPEED stays declared so the car keeps sending it (we read the real value); its value is zeroed
+            // in the batch, so Android Auto still sees the car parked and applies no tap restriction.
+            *sensor = id;
+            info!("patch: sensor channel {id:?} (speed zeroed in batches, not stripped)");
         }
         if o.video_in_motion {
-            *sensor = id;
-            info!("patch: sensor channel {id:?}");
             let len = src.sensors.len();
+            // Other motion sensors are stripped from the declaration; speed is kept (zeroed in the batch).
             let motion = [
                 SENSOR_ACCELEROMETER_DATA,
                 SENSOR_GYROSCOPE_DATA,
                 SENSOR_DEAD_RECKONING_DATA,
-                SENSOR_SPEED,
             ];
             src.sensors.retain(|s| !motion.contains(&s.sensor_type()));
             if (src.sensors.len() != len) | put(&mut src.location_characterization, RAW_GPS_ONLY) {
@@ -432,9 +459,16 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
 }
 
 /// Video in motion: reports a parked, stationary car.
-fn patch_batch(b: &mut SensorBatch) -> bool {
+fn patch_batch(b: &mut SensorBatch, full: bool) -> bool {
     // A batch may carry several samples per sensor; each must look parked.
     let mut changed = false;
+    // Always: zero SENSOR_SPEED so Android Auto sees the car parked (removes the tap restriction) while it stays declared.
+    for d in &mut b.speed_data {
+        changed |= put(&mut d.speed_e3, 0) | put(&mut d.cruise_engaged, false);
+    }
+    if !full {
+        return changed;
+    }
     for d in &mut b.driving_status_data {
         changed |= put(&mut d.status, 0);
     }
@@ -443,9 +477,6 @@ fn patch_batch(b: &mut SensorBatch) -> bool {
     }
     for d in &mut b.parking_brake_data {
         changed |= put(&mut d.parking_brake, true);
-    }
-    for d in &mut b.speed_data {
-        changed |= put(&mut d.speed_e3, 0) | put(&mut d.cruise_engaged, false);
     }
     for d in &mut b.location_data {
         changed |= put(&mut d.speed_e3, 0) | put(&mut d.bearing_e6, 0);
@@ -708,11 +739,26 @@ mod tests {
 
     #[test]
     fn tap_restriction() {
-        let (_, r) = run(Opts {
+        let mut p = Patcher::new(Opts {
             no_tap_restriction: true,
             ..Default::default()
         });
-        assert_eq!(sensor_types(&r), [SENSOR_GEAR, SENSOR_GYROSCOPE_DATA]);
+        // The declaration is no longer modified (SENSOR_SPEED stays), so passing the SDR may report no change.
+        let mut sv = sdr();
+        p.car_to_phone(0, &mut sv).unwrap();
+        let r: ServiceDiscoveryResponse = parse(&sv);
+        // SENSOR_SPEED stays declared (so the car keeps sending it); only its value is zeroed in the batch
+        assert_eq!(
+            sensor_types(&r),
+            [SENSOR_SPEED, SENSOR_GEAR, SENSOR_GYROSCOPE_DATA]
+        );
+        assert!(p.wants(SENSOR_CH));
+        let mut v = batch();
+        assert!(p.car_to_phone(SENSOR_CH, &mut v).unwrap());
+        let b: SensorBatch = parse(&v);
+        assert!(b.speed_data.iter().all(|s| s.speed_e3() == 0));
+        // Not the full parked treatment: gear is left as the car sent it
+        assert_eq!(b.gear_data[0].gear(), Gear::GEAR_DRIVE);
         assert_eq!(
             r.services[0].media_sink_service.video_configs[0].density(),
             140
@@ -761,7 +807,7 @@ mod tests {
         assert!(!p.car_to_phone(SENSOR_CH, &mut v).unwrap());
         let (mut p, r) = run(opts);
         assert!(p.wants(SENSOR_CH) && !p.wants(1));
-        assert_eq!(sensor_types(&r), [SENSOR_GEAR]);
+        assert_eq!(sensor_types(&r), [SENSOR_SPEED, SENSOR_GEAR]);
         assert_eq!(
             r.services[1]
                 .sensor_source_service
@@ -816,7 +862,7 @@ mod tests {
             r.services[0].media_sink_service.video_configs[1].real_density(),
             240
         );
-        assert_eq!(sensor_types(&r), [SENSOR_GEAR]);
+        assert_eq!(sensor_types(&r), [SENSOR_SPEED, SENSOR_GEAR]);
         assert_eq!(r.model(), DHU_MODEL);
     }
 }

@@ -300,17 +300,22 @@ class MainActivity : ComponentActivity() {
                             NavHud.refresh()
                         }
                         if (onlyApps) {
-                            // Companion is always offered; plus whatever the probe has seen on the car screen
-                            val pm = packageManager
-                            val candidates = (setOf("me.aap.fermata.companion") + prefs.navHudSeenApps).sorted()
                             if (!WindowProbe.isEnabled(this@MainActivity)) {
                                 Hint(stringResource(R.string.hud_apps_service))
                             }
+                            // Companion is always offered; plus whatever the probe has seen on the car screen.
+                            // Resolve labels once (PackageManager I/O must not run on every recomposition).
+                            val labels =
+                                remember(prefs.navHudSeenApps) {
+                                    val pm = packageManager
+                                    (setOf("me.aap.fermata.companion") + prefs.navHudSeenApps).sorted().map { pkg ->
+                                        pkg to
+                                            runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }
+                                                .getOrDefault(pkg)
+                                    }
+                                }
                             var chosen by remember { mutableStateOf(prefs.navHudApps) }
-                            for (pkg in candidates) {
-                                val label =
-                                    runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }
-                                        .getOrDefault(pkg)
+                            for ((pkg, label) in labels) {
                                 CheckRow(label, pkg in chosen) { on ->
                                     chosen = if (on) chosen + pkg else chosen - pkg
                                     prefs.navHudApps = chosen
