@@ -120,14 +120,22 @@ class CarWifi(
         timeoutMs: Long = 30_000,
     ): Socket {
         val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        // A VPN forbids this app binding a socket to the car network. If the app is excluded from the VPN,
+        // an unbound socket still reaches 10.42.1.1 by the car Wi-Fi's own route; fall back to that.
+        var unbound = false
         while (true) {
             val s =
-                try {
-                    network.socketFactory.createSocket()
-                } catch (e: SocketException) {
-                    // Non-bypassable VPN forbids binding to other networks
-                    if ((e.cause as? ErrnoException)?.errno != OsConstants.EPERM) throw e
-                    throw IOException("VPN blocks car Wi-Fi: exclude this app in VPN settings", e)
+                if (unbound) {
+                    Socket()
+                } else {
+                    try {
+                        network.socketFactory.createSocket()
+                    } catch (e: SocketException) {
+                        if ((e.cause as? ErrnoException)?.errno != OsConstants.EPERM) throw e
+                        Diag.log { "car network bind denied under VPN; retrying with an unbound socket" }
+                        unbound = true
+                        Socket()
+                    }
                 }
             try {
                 s.tcpNoDelay = true
@@ -139,7 +147,12 @@ class CarWifi(
                 return s
             } catch (e: IOException) {
                 s.close()
-                if (SystemClock.elapsedRealtime() + 500 >= deadline || closed.await(500, TimeUnit.MILLISECONDS)) throw e
+                if (SystemClock.elapsedRealtime() + 500 >= deadline || closed.await(500, TimeUnit.MILLISECONDS)) {
+                    if (unbound) {
+                        throw IOException("VPN blocks car Wi-Fi: exclude this app in the VPN, or allow local networks", e)
+                    }
+                    throw e
+                }
                 Diag.log { "HU TCP connect failed, retrying: $e" }
             }
         }

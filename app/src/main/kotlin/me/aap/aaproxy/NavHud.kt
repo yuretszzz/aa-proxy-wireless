@@ -41,6 +41,9 @@ object NavHud {
 
     // Re-shows the current image before TIMEOUT_MS runs out while the route is active
     private const val KEEP_ALIVE_MS = 30_000L
+
+    // Treat Fermata as the foreground app for this long after its last overlay (bridges gaps between its images)
+    private const val FERMATA_WINDOW_MS = 12_000L
     private const val BLANK = "blank"
     private val blank: Bitmap by lazy { Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888) }
     private val keepAlive =
@@ -118,6 +121,8 @@ object NavHud {
         val prefs = Prefs(app)
         val s = state
         if (!prefs.navHud || !prefs.navHudShow || s == null || !s.active) return hide()
+        // Only over Fermata: show the hint while Fermata (its overlay) is the foreground app
+        if (prefs.navHudFermata && !Overlay.appOverlayActive(FERMATA_WINDOW_MS)) return hide()
         if (s.meters !in 0..prefs.navHudDistance) {
             if (!prefs.navHudKeep) return hide()
             // Every switch of the overlay makes Android Auto flash its navigation full screen, so between maneuvers
