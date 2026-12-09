@@ -98,6 +98,22 @@ pub fn declare(sdr: &mut ServiceDiscoveryResponse) -> Option<u8> {
 }
 
 /// Turn event (deprecated API) -> `NavigationType`.
+/// Names the instrument-cluster nav message ids we care about (diagnostic).
+fn nav_message_name(id: u16) -> &'static str {
+    match u32::from(id) {
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATUS as u32 => "NAVIGATION_STATUS",
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_TURN_EVENT as u32 => {
+            "TURN_EVENT (legacy, no lanes/then)"
+        }
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_DISTANCE_EVENT as u32 => "DISTANCE_EVENT (legacy)",
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATE as u32 => "NAVIGATION_STATE (has lanes/then)",
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_CURRENT_POSITION as u32 => "CURRENT_POSITION (ETA)",
+        x if x == INSTRUMENT_CLUSTER_START as u32 => "START",
+        x if x == INSTRUMENT_CLUSTER_STOP as u32 => "STOP",
+        _ => "other",
+    }
+}
+
 fn legacy_maneuver(e: &NavigationNextTurnEvent) -> i32 {
     use navigation_maneuver::NavigationType as T;
     use navigation_next_turn_event::NextTurnEnum as E;
@@ -163,6 +179,8 @@ pub struct Nav {
     asm: Option<Vec<u8>>,
     state: NavState,
     changed: bool,
+    /// Message ids already logged once, to report which nav messages the car actually sends (diagnostic).
+    seen: std::collections::HashSet<u16>,
 }
 
 impl Nav {
@@ -210,6 +228,9 @@ impl Nav {
 
     fn message(&mut self, msg: &[u8]) -> Option<Vec<u8>> {
         let id = u16::from_be_bytes(*msg.first_chunk()?);
+        if self.seen.insert(id) {
+            info!("nav: car sends message {id} ({})", nav_message_name(id));
+        }
         let body = &msg[2..];
         let s = &mut self.state;
         let before = s.clone();
