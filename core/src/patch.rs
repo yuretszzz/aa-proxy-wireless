@@ -69,6 +69,8 @@ pub struct Patcher {
     speed: Option<i32>,
     /// Last speed written to the log, to avoid spamming on every batch.
     speed_logged: i32,
+    /// Cruise state last logged (None until the first speed sample): whether the car fills it at all is logged once.
+    cruise_logged: Option<bool>,
     diag: bool,
     /// The car's input channel, once the Navigation key is declared on it ([`FLAG_LEAVE_TO_MAP`]).
     input: Option<u8>,
@@ -83,6 +85,7 @@ impl Patcher {
             night: None,
             speed: None,
             speed_logged: i32::MIN,
+            cruise_logged: None,
             diag: false,
             input: None,
         }
@@ -174,8 +177,36 @@ impl Patcher {
                         }
                         if let Some(sp) = b.speed_data.last() {
                             self.speed = Some(sp.speed_e3());
+                            if self.diag {
+                                let cruise = sp.cruise_engaged();
+                                if self.cruise_logged.is_none() {
+                                    info!(
+                                        "car: speed data has cruise_engaged={} cruise_set_speed={}",
+                                        if sp.cruise_engaged.is_some() {
+                                            "yes"
+                                        } else {
+                                            "no"
+                                        },
+                                        if sp.cruise_set_speed.is_some() {
+                                            "yes"
+                                        } else {
+                                            "no"
+                                        }
+                                    );
+                                } else if self.cruise_logged != Some(cruise) {
+                                    info!(
+                                        "car: cruise {} (set {:.0})",
+                                        if cruise { "on" } else { "off" },
+                                        sp.cruise_set_speed() as f32 * 0.0036
+                                    );
+                                }
+                                self.cruise_logged = Some(cruise);
+                            }
                             // Log only on a real change (>= ~1.8 km/h) so it does not flood
-                            if self.diag && (sp.speed_e3() - self.speed_logged).abs() >= 500 {
+                            if self.diag
+                                && (i64::from(sp.speed_e3()) - i64::from(self.speed_logged)).abs()
+                                    >= 500
+                            {
                                 self.speed_logged = sp.speed_e3();
                                 info!(
                                     "car: speed {:.0} km/h{}",
@@ -874,6 +905,27 @@ mod tests {
             (DHU_MAKE, DHU_MODEL, DHU_MAKE, DHU_MODEL)
         );
         assert_eq!(sensor_types(&r).len(), 3);
+    }
+
+    #[test]
+    fn cruise_state_tracked() {
+        let (mut p, _) = run(Opts {
+            video_in_motion: true,
+            ..Default::default()
+        });
+        p.set_diag(true);
+        let mut b = batch();
+        p.car_to_phone(SENSOR_CH, &mut b).unwrap();
+        // The last sample counts: the batch's last speed has no cruise flag
+        assert_eq!(p.cruise_logged, Some(false));
+        let mut on = SensorBatch::new();
+        let s = on.speed_data.add();
+        s.set_speed_e3(20_000);
+        s.set_cruise_engaged(true);
+        s.set_cruise_set_speed(25_000);
+        p.car_to_phone(SENSOR_CH, &mut frame(SENSOR_MESSAGE_BATCH as u16, &on))
+            .unwrap();
+        assert_eq!(p.cruise_logged, Some(true));
     }
 
     #[test]
