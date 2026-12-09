@@ -13,7 +13,6 @@ pub mod overlay;
 pub mod patch;
 mod proxy;
 mod tls;
-mod vendor;
 
 pub use patch::Opts;
 

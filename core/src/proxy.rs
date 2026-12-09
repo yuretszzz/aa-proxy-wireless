@@ -9,7 +9,6 @@ use crate::protos::ControlMessageType::{
     MESSAGE_BYEBYE_REQUEST, MESSAGE_BYEBYE_RESPONSE, MESSAGE_ENCAPSULATED_SSL,
 };
 use crate::protos::{ByeByeReason, ByeByeRequest};
-use crate::vendor::Probe;
 use crate::{diag, tls, Result};
 use log::{debug, info, warn};
 use protobuf::Message;
@@ -350,7 +349,6 @@ fn pump(
     mut rw: Option<&mut Rewriter>,
     ov: &mut Overlay,
     nav: &mut Nav,
-    probe: &mut Probe,
     plain: &mut Vec<u8>,
     diag: bool,
 ) -> Result<bool> {
@@ -439,12 +437,6 @@ fn pump(
                         pos += h.hlen + h.len;
                         continue;
                     }
-                    // The vendor extension, once the proxy opened it, is the proxy's: the car's frames there stop here.
-                    if rw.is_some() && probe.channel() == Some(h.ch) {
-                        probe.car(h, plain);
-                        pos += h.hlen + h.len;
-                        continue;
-                    }
                     if rw.is_none() && h.ch == 0 && h.flags & FIRST != 0 {
                         src.bye |= is_bye(plain);
                     }
@@ -494,7 +486,6 @@ pub async fn run(
     };
     let mut ov = Overlay::new(codec);
     let mut nav = Nav::default();
-    let mut probe = Probe::default();
     let mut plain = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let end: Result<()> = async {
@@ -543,7 +534,6 @@ pub async fn run(
                     Some(&mut rw),
                     &mut ov,
                     &mut nav,
-                    &mut probe,
                     &mut plain,
                     diag,
                 )
@@ -551,9 +541,8 @@ pub async fn run(
                 // Known once the car's ServiceDiscoveryResponse has passed, before the phone opens channels.
                 nav.set_channel(rw.patcher.nav());
                 nav.set_night(rw.patcher.night());
-                probe.found(rw.patcher.vendor());
                 let p = pump(
-                    &mut phone, &mut car, None, &mut ov, &mut nav, &mut probe, &mut plain, diag,
+                    &mut phone, &mut car, None, &mut ov, &mut nav, &mut plain, diag,
                 )
                 .map_err(|e| format!("phone: {e}"))?;
                 if let Some(s) = nav.take_change() {
@@ -567,12 +556,8 @@ pub async fn run(
                 }
             }
             if poll {
-                let now = Instant::now();
-                ov.poll(now);
+                ov.poll(Instant::now());
                 inject(&mut ov, &mut car, &mut phone)?;
-                if let Some((ch, flags, msg)) = probe.poll(now) {
-                    put(&mut car.tls, &mut car.out, ch, flags, 0, &msg)?;
-                }
             }
             car.flush()?;
             phone.flush()?;
@@ -591,7 +576,6 @@ pub async fn run(
         }
     }
     .await;
-    probe.summary();
     // The car vanished without a goodbye (e.g. its Wi-Fi dropped with the ignition): say it to the phone as the car would,
     // so that Android Auto ends the session cleanly rather than keeping a dead client that crashes its next session.
     if car.stage == Stage::Ready
@@ -872,145 +856,6 @@ mod tests {
         drop(c);
         proxy.join().unwrap().unwrap();
         phone.join().unwrap();
-    }
-
-    /// Probing: the proxy opens the car's vendor extension itself; what the car sends there never reaches the phone.
-    #[test]
-    fn vendor_extension_is_probed() {
-        use crate::protos::ControlMessageType::*;
-        use crate::protos::*;
-        use crate::vendor::CONTROL;
-        use protobuf::Message;
-        let (car_peer, car) = pair();
-        let (phone_peer, phone) = pair();
-        let opts = Opts {
-            vendor_probe: true,
-            ..Opts::default()
-        };
-        let proxy = thread::spawn(move || crate::run(phone, car, &certs(), opts, false, None));
-        let phone = thread::spawn(move || {
-            let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
-            assert_eq!(p.recv().1, VERSION_REQ);
-            p.send(0, FIRST | LAST, 0, VERSION_RESP);
-            p.handshake();
-            assert_eq!(p.recv().1, AUTH);
-            let (h, _) = p.recv();
-            assert_eq!(h.ch, 0, "the service list");
-            // Only the ch3 message: nothing of the vendor channel reaches the phone
-            let (h, pong) = p.recv();
-            assert_eq!((h.ch, pong.as_slice()), (3, &b"\x00\x0bpong"[..]));
-        });
-
-        let mut c = Peer::new(car_peer, tls::client(&certs()).unwrap());
-        c.send(0, FIRST | LAST, 0, VERSION_REQ);
-        assert_eq!(c.recv().1, VERSION_RESP);
-        c.handshake();
-        c.send(0, ENCRYPTED | FIRST | LAST, 0, AUTH);
-        let mut sdr = ServiceDiscoveryResponse::new();
-        let mut s = Service::new();
-        s.set_id(4);
-        let mut v = VendorExtensionService::new();
-        v.set_service_name("com.example.oem".into());
-        s.vendor_extension_service = Some(v).into();
-        sdr.services.push(s);
-        let mut m = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
-            .to_be_bytes()
-            .to_vec();
-        sdr.write_to_vec(&mut m).unwrap();
-        c.send(0, ENCRYPTED | FIRST | LAST, 0, &m);
-        // The proxy opens the vendor channel in the phone's place
-        let (h, r) = c.recv();
-        assert_eq!((h.ch, h.flags), (4, ENCRYPTED | CONTROL | FIRST | LAST));
-        assert_eq!(
-            u16::from_be_bytes([r[0], r[1]]),
-            MESSAGE_CHANNEL_OPEN_REQUEST as u16
-        );
-        assert_eq!(
-            ChannelOpenRequest::parse_from_bytes(&r[2..])
-                .unwrap()
-                .service_id(),
-            4
-        );
-        let mut resp = ChannelOpenResponse::new();
-        resp.set_status(MessageStatus::STATUS_SUCCESS);
-        let mut m = (MESSAGE_CHANNEL_OPEN_RESPONSE as u16)
-            .to_be_bytes()
-            .to_vec();
-        resp.write_to_vec(&mut m).unwrap();
-        c.send(4, ENCRYPTED | CONTROL | FIRST | LAST, 0, &m);
-        c.send(4, ENCRYPTED | FIRST | LAST, 0, b"\x80\x01vehicle data");
-        c.send(3, ENCRYPTED | FIRST | LAST, 0, b"\x00\x0bpong");
-        phone.join().unwrap();
-        drop(c);
-        proxy.join().unwrap().unwrap();
-    }
-
-    /// The HUD channel is declared to the phone, answered by the proxy and never reaches the car.
-    #[test]
-    fn hud_channel_is_the_proxys() {
-        use crate::protos::ControlMessageType::*;
-        use crate::protos::*;
-        use protobuf::Message;
-        const CONTROL: u8 = 1 << 2;
-        let (car_peer, car) = pair();
-        let (phone_peer, phone) = pair();
-        let opts = Opts {
-            nav_hud: true,
-            ..Opts::default()
-        };
-        let proxy = thread::spawn(move || crate::run(phone, car, &certs(), opts, false, None));
-        let phone = thread::spawn(move || {
-            let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
-            assert_eq!(p.recv().1, VERSION_REQ);
-            p.send(0, FIRST | LAST, 0, VERSION_RESP);
-            p.handshake();
-            assert_eq!(p.recv().1, AUTH);
-            let (h, sdr) = p.recv();
-            assert_eq!(h.ch, 0);
-            let sdr = ServiceDiscoveryResponse::parse_from_bytes(&sdr[2..]).unwrap();
-            let nav = sdr
-                .services
-                .iter()
-                .find(|s| s.navigation_status_service.is_some())
-                .expect("HUD service declared");
-            assert_eq!(nav.id(), 2);
-            let mut req = ChannelOpenRequest::new();
-            req.set_priority(0);
-            req.set_service_id(2);
-            let mut m = (MESSAGE_CHANNEL_OPEN_REQUEST as u16).to_be_bytes().to_vec();
-            req.write_to_vec(&mut m).unwrap();
-            p.send(2, ENCRYPTED | CONTROL | FIRST | LAST, 0, &m);
-            let (h, r) = p.recv();
-            assert_eq!((h.ch, h.flags), (2, ENCRYPTED | CONTROL | FIRST | LAST));
-            assert_eq!(
-                u16::from_be_bytes([r[0], r[1]]),
-                MESSAGE_CHANNEL_OPEN_RESPONSE as u16
-            );
-            // Navigation data for the HUD, then a message for the car
-            p.send(2, ENCRYPTED | FIRST | LAST, 0, b"\x80\x05\x08\x01\x10\x02");
-            p.send(3, ENCRYPTED | FIRST | LAST, 0, b"\x00\x0bpong");
-        });
-
-        let mut c = Peer::new(car_peer, tls::client(&certs()).unwrap());
-        c.send(0, FIRST | LAST, 0, VERSION_REQ);
-        assert_eq!(c.recv().1, VERSION_RESP);
-        c.handshake();
-        c.send(0, ENCRYPTED | FIRST | LAST, 0, AUTH);
-        let mut sdr = ServiceDiscoveryResponse::new();
-        let mut s = Service::new();
-        s.set_id(1);
-        sdr.services.push(s);
-        let mut m = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
-            .to_be_bytes()
-            .to_vec();
-        sdr.write_to_vec(&mut m).unwrap();
-        c.send(0, ENCRYPTED | FIRST | LAST, 0, &m);
-        // Only the ch3 message arrives: nothing of the HUD channel reaches the car
-        let (h, pong) = c.recv();
-        assert_eq!((h.ch, pong.as_slice()), (3, &b"\x00\x0bpong"[..]));
-        phone.join().unwrap();
-        drop(c);
-        proxy.join().unwrap().unwrap();
     }
 
     /// A non-zero car AuthResponse.status ends the session with an actionable error, also when ch0 is rewritten.

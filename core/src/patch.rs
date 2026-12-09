@@ -13,10 +13,12 @@ pub const FLAG_NO_TAP_RESTRICTION: i32 = 1;
 pub const FLAG_VIDEO_IN_MOTION: i32 = 2;
 pub const FLAG_DEVELOPER_MODE: i32 = 4;
 pub const FLAG_NAV_HUD: i32 = 8;
-pub const FLAG_VENDOR_PROBE: i32 = 16;
+/// With developer mode: present as "Google/Emulator" instead of "Google/Desktop Head Unit" (avoids AA's crashy DHU paths).
+pub const FLAG_DEV_EMULATOR: i32 = 16;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
+const EMU_MODEL: &str = "Emulator";
 const RAW_GPS_ONLY: u32 = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,10 +27,10 @@ pub struct Opts {
     pub no_tap_restriction: bool,
     pub video_in_motion: bool,
     pub developer_mode: bool,
+    /// With developer mode: use model "Emulator" instead of "Desktop Head Unit".
+    pub dev_emulator: bool,
     /// Declare a navigation status channel to the phone for the HUD (`nav`).
     pub nav_hud: bool,
-    /// Experimental: open the car's vendor extension and log what it sends (`vendor`).
-    pub vendor_probe: bool,
 }
 
 impl Opts {
@@ -39,8 +41,8 @@ impl Opts {
             no_tap_restriction: flags & FLAG_NO_TAP_RESTRICTION != 0,
             video_in_motion: flags & FLAG_VIDEO_IN_MOTION != 0,
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
+            dev_emulator: flags & FLAG_DEV_EMULATOR != 0,
             nav_hud: flags & FLAG_NAV_HUD != 0,
-            vendor_probe: flags & FLAG_VENDOR_PROBE != 0,
         }
     }
 }
@@ -52,8 +54,6 @@ pub struct Patcher {
     nav: Option<u8>,
     /// The car's last night mode report (`SENSOR_NIGHT_MODE`), for the HUD's colors.
     night: Option<bool>,
-    /// The car's vendor extension channel, when probing.
-    vendor: Option<u8>,
 }
 
 impl Patcher {
@@ -63,7 +63,6 @@ impl Patcher {
             sensor: None,
             nav: None,
             night: None,
-            vendor: None,
         }
     }
 
@@ -73,10 +72,6 @@ impl Patcher {
 
     pub fn night(&self) -> Option<bool> {
         self.night
-    }
-
-    pub fn vendor(&self) -> Option<u8> {
-        self.vendor
     }
 
     /// True if car->phone messages on `channel` may be patched, so the relay must deliver them reassembled.
@@ -89,7 +84,6 @@ impl Patcher {
                     || o.video_in_motion
                     || o.developer_mode
                     || o.nav_hud
-                    || o.vendor_probe
             }
             ch => self.sensor == Some(ch),
         }
@@ -107,16 +101,8 @@ impl Patcher {
         match channel {
             0 if id == MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 => {
                 let (opts, sensor, nav) = (self.opts, &mut self.sensor, &mut self.nav);
-                let vendor = &mut self.vendor;
                 apply(msg, |sdr: &mut ServiceDiscoveryResponse| {
                     let changed = patch_sdr(opts, sensor, sdr);
-                    if opts.vendor_probe {
-                        *vendor = sdr
-                            .services
-                            .iter()
-                            .find(|s| s.vendor_extension_service.is_some())
-                            .and_then(|s| u8::try_from(s.id()).ok());
-                    }
                     if opts.nav_hud {
                         *nav = crate::nav::declare(sdr);
                         // The HUD follows the car's night mode: sensor batches must be seen
@@ -392,18 +378,19 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
     }
 
     if o.developer_mode {
+        let model = if o.dev_emulator { EMU_MODEL } else { DHU_MODEL };
         let mut dev = put(&mut sdr.make, DHU_MAKE.into())
-            | put(&mut sdr.model, DHU_MODEL.into())
+            | put(&mut sdr.model, model.into())
             | put(&mut sdr.head_unit_make, DHU_MAKE.into())
-            | put(&mut sdr.head_unit_model, DHU_MODEL.into());
+            | put(&mut sdr.head_unit_model, model.into());
         if let Some(i) = sdr.headunit_info.as_mut() {
             dev |= put(&mut i.make, DHU_MAKE.into())
-                | put(&mut i.model, DHU_MODEL.into())
+                | put(&mut i.model, model.into())
                 | put(&mut i.head_unit_make, DHU_MAKE.into())
-                | put(&mut i.head_unit_model, DHU_MODEL.into());
+                | put(&mut i.head_unit_model, model.into());
         }
         if dev {
-            info!("patch: developer mode (make/model = {DHU_MAKE}/{DHU_MODEL})");
+            info!("patch: developer mode (make/model = {DHU_MAKE}/{model})");
             changed = true;
         }
     }
@@ -608,16 +595,17 @@ mod tests {
         assert_eq!(Opts::from_flags(-1, 0).dpi, 0);
         assert_eq!(Opts::from_flags(65_536, 0).dpi, 0);
         assert_eq!(
-            Opts::from_flags(160, 31),
+            Opts::from_flags(160, 15),
             Opts {
                 dpi: 160,
                 no_tap_restriction: true,
                 video_in_motion: true,
                 developer_mode: true,
                 nav_hud: true,
-                vendor_probe: true,
+                ..Default::default()
             }
         );
+        assert!(Opts::from_flags(0, FLAG_DEV_EMULATOR).dev_emulator);
     }
 
     #[test]
@@ -715,6 +703,17 @@ mod tests {
             (DHU_MAKE, DHU_MODEL, DHU_MAKE, DHU_MODEL)
         );
         assert_eq!(sensor_types(&r).len(), 3);
+    }
+
+    #[test]
+    fn developer_mode_emulator() {
+        let (_, r) = run(Opts {
+            developer_mode: true,
+            dev_emulator: true,
+            ..Default::default()
+        });
+        assert_eq!((r.make(), r.model()), (DHU_MAKE, EMU_MODEL));
+        assert_eq!(r.headunit_info.model(), EMU_MODEL);
     }
 
     #[test]

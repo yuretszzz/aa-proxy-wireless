@@ -218,7 +218,13 @@ class MainActivity : ComponentActivity() {
                     )
                     Toggle(stringResource(R.string.no_tap), stringResource(R.string.no_tap_desc), prefs::noTapRestriction)
                     Toggle(stringResource(R.string.video), stringResource(R.string.video_desc), prefs::videoInMotion)
-                    Toggle(stringResource(R.string.dev), stringResource(R.string.dev_desc), prefs::developerMode)
+                    var dev by remember { mutableStateOf(prefs.developerMode) }
+                    Toggle(stringResource(R.string.dev), stringResource(R.string.dev_desc), prefs::developerMode) {
+                        dev = prefs.developerMode
+                    }
+                    if (dev) {
+                        Toggle(stringResource(R.string.dev_emu), stringResource(R.string.dev_emu_desc), prefs::devEmulator)
+                    }
                     Hint(stringResource(R.string.changes_hint))
                 }
 
@@ -283,7 +289,6 @@ class MainActivity : ComponentActivity() {
                         lifecycleScope.launch(Dispatchers.IO) { Diag.update(applicationContext) }
                     }
                     Hint(stringResource(R.string.diag_bt))
-                    Toggle(stringResource(R.string.vendor_probe), stringResource(R.string.vendor_probe_desc), prefs::vendorProbe)
                     var target by remember { mutableStateOf(prefs.testHeadUnit) }
                     OutlinedTextField(
                         target,
