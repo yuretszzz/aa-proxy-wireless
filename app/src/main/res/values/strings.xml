@@ -125,7 +125,7 @@
 	<string name="hud_apps_desc">Show the hint only while the car screen shows one of the apps you pick below (for example Fermata companion), not over the map app itself. Needs the accessibility service.</string>
 	<string name="hud_apps_service">Turn on "AA Proxy window probe" in Settings -> Accessibility, then drive once so the apps on the car screen appear here.</string>
 	<string name="leave_to_map">Return to the map when the car turns off</string>
-	<string name="leave_to_map_desc">When the car disappears mid-session, the proxy presses the car\'s Navigation key for it before ending the session. A session that ends on a full-screen app (such as Fermata) makes Android Auto fail the next connection, which then succeeds only on the second attempt. Takes effect on the next session.</string>
+	<string name="leave_to_map_desc">When the car disappears mid-session, the proxy presses the car\'s Navigation key before ending the session. A session that ends on a full-screen app (such as Fermata) makes Android Auto fail the next connection, which then succeeds only on the second attempt. For this the proxy tells Android Auto that the car has a Navigation key. Takes effect on the next session.</string>
 	<string name="proto17">Claim head unit protocol 1.7 (experimental)</string>
 	<string name="proto17_desc">Tells the phone the car speaks the newer protocol, so Google Maps may send arrival time, lanes and the next turn (your car natively sends only the turn and distance). The car really speaks an older protocol, so this can break video, sound or the whole session. If anything misbehaves, turn it off. Takes effect on the next session.</string>
 	<string name="open_accessibility">Open Accessibility settings</string>
