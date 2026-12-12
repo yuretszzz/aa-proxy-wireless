@@ -248,6 +248,7 @@ object Overlay {
         night: Boolean,
         cue: String,
         rerouting: Boolean,
+        angle: Int,
     ) = NavHud.update(
         active,
         maneuver,
@@ -266,6 +267,7 @@ object Overlay {
         night,
         cue,
         rerouting,
+        angle,
     )
 
     @Suppress("unused") // JNI upcall

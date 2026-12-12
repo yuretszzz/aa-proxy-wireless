@@ -78,6 +78,7 @@ object NavHud {
         val night: Boolean,
         val cue: String,
         val rerouting: Boolean,
+        val angle: Int,
         // When this state arrived, for an arrival time computed from arrivalSeconds
         val at: Long = System.currentTimeMillis(),
     )
@@ -110,6 +111,7 @@ object NavHud {
         night: Boolean,
         cue: String,
         rerouting: Boolean,
+        angle: Int,
     ) {
         val s =
             State(
@@ -130,6 +132,7 @@ object NavHud {
                 night,
                 cue,
                 rerouting,
+                angle,
             )
         main.post {
             state = s
@@ -194,7 +197,7 @@ object NavHud {
         val street = prefs.navHudStreet
         val eta = if (near) (if (prefs.navHudEta) eta(app, s) else "") else (if (prefs.navHudMiniEta) etaTime(app, s) else "")
         val k =
-            "${if (near) "card" else "chip"}|$stale|${s.rerouting}|${s.maneuver}|${s.exit}|${s.value}|${s.unit}|${s.meters}|" +
+            "${if (near) "card" else "chip"}|$stale|${s.rerouting}|${s.maneuver}|${s.exit}|${s.angle}|${s.value}|${s.unit}|${s.meters}|" +
                 "${if (street) s.road + "|" + s.cue else ""}|$eta|${s.then}|${s.thenExit}|${s.lanes.contentToString()}|" +
                 "${s.image.size}|${prefs.navHudBar}|${prefs.navHudGreen}|${s.night}|${prefs.navHudX}|${prefs.navHudY}"
         // Unchanged picture: keep it, but re-show every KEEP_ALIVE_MS so its overlay countdown never expires
@@ -239,7 +242,7 @@ object NavHud {
             if (near) {
                 render(app, s, street, eta, prefs.navHudBar)
             } else {
-                renderChip(app, s, stale, eta, prefs.navHudBar)
+                renderChip(app, s, stale, eta, street, prefs.navHudBar)
             } ?: return hide()
         key = k
         showHud(b, prefs.navHudX / 100f, prefs.navHudY / 100f)
@@ -288,22 +291,38 @@ object NavHud {
         exit: Int,
     ): String =
         when {
-            t == TYPE_DESTINATION || t in TYPE_DESTINATION_STRAIGHT..42 -> "⚑"
+            t == TYPE_DESTINATION || t in TYPE_DESTINATION_STRAIGHT..42 -> {
+                "⚑"
+            }
 
-            t == TYPE_STRAIGHT || t == TYPE_DEPART || t == TYPE_NAME_CHANGE -> "↑"
+            t == TYPE_STRAIGHT || t == TYPE_DEPART || t == TYPE_NAME_CHANGE -> {
+                "↑"
+            }
 
-            t in 30..35 -> (if (t == 32 || t == 33) "↻" else "↺") + (if (exit > 0) exit else "")
+            t in 30..35 || t in 43..46 -> {
+                (if (t == 32 || t == 33 || t == 43 || t == 44) "↻" else "↺") + (if (exit > 0) exit else "")
+            }
 
-            t == 11 || t == 19 -> "↶"
+            t == 11 || t == 19 -> {
+                "↶"
+            }
 
-            t == 12 || t == 20 -> "↷"
+            t == 12 || t == 20 -> {
+                "↷"
+            }
 
             // KEEP_LEFT, *_LEFT: odd values from 3 to 27
-            t in 3..27 && t % 2 == 1 -> "↰"
+            t in 3..27 && t % 2 == 1 -> {
+                "↰"
+            }
 
-            t in 4..28 && t % 2 == 0 -> "↱"
+            t in 4..28 && t % 2 == 0 -> {
+                "↱"
+            }
 
-            else -> "↑"
+            else -> {
+                "↑"
+            }
         }
 
     /** Arrival time: computed from the seconds left in the phone's time zone, else as the phone formats it. */
@@ -419,7 +438,7 @@ object NavHud {
         }
         // Google Maps' own maneuver icon, white
         val app = Overlay.app
-        val icon = app?.let { a -> GoogleFonts.maneuverName(s.maneuver)?.let { GoogleFonts.icon(a, it) } }
+        val icon = app?.let { a -> GoogleFonts.maneuverName(s.maneuver, s.angle)?.let { GoogleFonts.icon(a, it) } }
         if (icon != null) {
             icon.setTint(Color.WHITE)
             icon.setBounds(r.left.toInt(), r.top.toInt(), r.right.toInt(), r.bottom.toInt())
@@ -601,6 +620,7 @@ object NavHud {
         s: State,
         stale: Boolean,
         eta: String,
+        street: Boolean,
         bar: Boolean,
     ): Bitmap {
         val viewH = Overlay.viewHeight.takeIf { it > 0 } ?: 720
@@ -614,10 +634,15 @@ object NavHud {
         val dim = stale || s.rerouting
         val big = paint(hm * 0.5f, bold, if (dim) secondary else Color.WHITE)
         val etaP = paint(hm * 0.38f, regular, secondary)
+        // The road's number as a shield, as Maps' "45 km to [A7]": where the next maneuver leads
+        val roadNo = if (street && !s.rerouting) s.road.split(' ').firstOrNull { shield(it) != null } ?: "" else ""
+        val shP = paint(hm * 0.4f, medium)
+        val roadW = if (roadNo.isEmpty()) 0f else richWidth(roadNo, shP)
         val warnW = if (stale) hm * 0.62f else 0f
         val turnW = if (s.rerouting) 0f else icon + pad
         val w =
-            pad + turnW + big.measureText(text) + (if (eta.isEmpty()) 0f else pad + etaP.measureText(eta)) +
+            pad + turnW + big.measureText(text) + (if (roadNo.isEmpty()) 0f else pad + roadW) +
+                (if (eta.isEmpty()) 0f else pad + etaP.measureText(eta)) +
                 (if (stale) pad * 0.6f + warnW else 0f) + pad
         val bmp = Bitmap.createBitmap((2 * margin + w).toInt() + 1, (2 * margin + hm).toInt() + 1, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
@@ -636,6 +661,11 @@ object NavHud {
         val base = box.centerY() - (big.fontMetrics.ascent + big.fontMetrics.descent) / 2
         c.drawText(text, x, base, big)
         x += big.measureText(text)
+        if (roadNo.isNotEmpty()) {
+            x += pad
+            drawRich(c, roadNo, x, base, shP, roadW + 1f)
+            x += roadW
+        }
         if (eta.isNotEmpty()) {
             x += pad
             c.drawText(eta, x, base, etaP)
@@ -652,9 +682,11 @@ object NavHud {
         return bmp
     }
 
-    // Road numbers drawn as shields, like Google Maps: E-roads green, Romanian national roads (DN) red with the number.
+    // Road numbers drawn as shields, like Google Maps: E-roads and motorways (A3) green, Romanian national roads (DN) red
+    // with the number.
     // Others stay text until seen how Maps shows them.
     private val ROAD_E = Regex("E\\d{1,3}")
+    private val ROAD_A = Regex("A\\d{1,3}")
     private val ROAD_DN = Regex("DN(\\d{1,3}[A-Z]?)")
 
     private class Shield(
@@ -666,7 +698,7 @@ object NavHud {
 
     private fun shield(word: String): Shield? =
         when {
-            ROAD_E.matches(word) -> Shield(word, Color.rgb(30, 123, 58))
+            ROAD_E.matches(word) || ROAD_A.matches(word) -> Shield(word, Color.rgb(30, 123, 58))
             ROAD_DN.matches(word) -> Shield(ROAD_DN.matchEntire(word)!!.groupValues[1], Color.rgb(198, 40, 40), badge = true)
             else -> null
         }

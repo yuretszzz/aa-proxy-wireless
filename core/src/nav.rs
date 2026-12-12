@@ -32,6 +32,8 @@ pub struct NavState {
     pub maneuver: i32,
     /// Roundabout exit number; 0 if none.
     pub exit: i32,
+    /// Roundabout exit angle in degrees, in the direction of travel (the *_WITH_ANGLE maneuvers); 0 if none.
+    pub angle: i32,
     pub road: String,
     /// The phone's cue for the maneuver ("Toward DN2 E60 Șoseaua ..."), often the road plus where it leads; empty if none
     /// (only the newer API sends it).
@@ -66,10 +68,11 @@ impl NavState {
     /// One log line, without the image bytes and the street name.
     pub fn summary(&self) -> String {
         format!(
-            "active={} maneuver={} exit={} meters={} seconds={} value={:?} unit={} image={}B arrival={}s eta={:?} then={} lanes={:x?} night={} rerouting={} road={}ch cue={}ch",
+            "active={} maneuver={} exit={} angle={} meters={} seconds={} value={:?} unit={} image={}B arrival={}s eta={:?} then={} lanes={:x?} night={} rerouting={} road={}ch cue={}ch",
             self.active,
             self.maneuver,
             self.exit,
+            self.angle,
             self.meters,
             self.seconds,
             self.value,
@@ -364,6 +367,7 @@ impl Nav {
                         s.active = true;
                         s.maneuver = step.maneuver.type_().value();
                         s.exit = step.maneuver.roundabout_exit_number();
+                        s.angle = step.maneuver.roundabout_exit_angle();
                         s.road = step.road.name().to_owned();
                         s.cue = step.cue.alternate_text.first().cloned().unwrap_or_default();
                         if s.road.is_empty() {
@@ -559,6 +563,9 @@ mod tests {
         step.maneuver
             .mut_or_insert_default()
             .set_roundabout_exit_number(2);
+        step.maneuver
+            .mut_or_insert_default()
+            .set_roundabout_exit_angle(90);
         step.cue
             .mut_or_insert_default()
             .alternate_text
@@ -608,6 +615,7 @@ mod tests {
         );
         // No road name: the cue stands in for it, and is kept as is
         assert_eq!(s.cue, "Bd. Dacia");
+        assert_eq!(s.angle, 90);
         assert_eq!(
             (s.value.as_str(), s.unit),
             ("40", navigation_distance::DistanceUnits::METERS.value())
@@ -619,6 +627,21 @@ mod tests {
         );
         // NORMAL_LEFT=4; STRAIGHT=1 (recommended) + SLIGHT_RIGHT=3
         assert_eq!(s.lanes, [1 << 4, (1 << 1) | (1 << 3) | (1 << 17)]);
+    }
+
+    /// Maneuver types past 42 (androidx.car.app numbering) are read as such, not as UNKNOWN.
+    #[test]
+    fn newer_maneuver_types() {
+        let mut nav = Nav::default();
+        let mut m = NavigationState::new();
+        let mut step = NavigationStep::new();
+        step.maneuver
+            .mut_or_insert_default()
+            .set_type(navigation_maneuver::NavigationType::ROUNDABOUT_EXIT_CCW);
+        m.steps.push(step);
+        let (h, p) = frame(&msg(INSTRUMENT_CLUSTER_NAVIGATION_STATE as u16, &m));
+        nav.phone(h, &p).unwrap();
+        assert_eq!(nav.take_change().unwrap().maneuver, 46);
     }
 
     /// An unchanged state still reaches the app every HEARTBEAT while the phone sends; rerouting is reported.

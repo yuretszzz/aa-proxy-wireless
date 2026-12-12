@@ -76,7 +76,10 @@ object GoogleFonts {
     }
 
     /** Google Maps' icon for a `NavigationManeuver.NavigationType`; null for types it has none for (ferries). */
-    fun maneuverName(type: Int): String? {
+    fun maneuverName(
+        type: Int,
+        angle: Int = 0,
+    ): String? {
         val side = if (type % 2 == 1) "left" else "right"
         return when (type) {
             1 -> "maneuver_depart"
@@ -116,9 +119,22 @@ object GoogleFonts {
 
             31 -> "maneuver_roundabout_exit_ccw"
 
-            32, 33 -> "maneuver_roundabout_enter_and_exit_cw"
+            32 -> "maneuver_roundabout_enter_and_exit_cw"
 
-            34, 35 -> "maneuver_roundabout_enter_and_exit_ccw"
+            33 -> roundaboutByAngle("cw", angle)
+
+            34 -> "maneuver_roundabout_enter_and_exit_ccw"
+
+            35 -> roundaboutByAngle("ccw", angle)
+
+            // androidx.car.app numbering past 42
+            43 -> "maneuver_roundabout_enter_cw"
+
+            44 -> "maneuver_roundabout_exit_cw"
+
+            45 -> "maneuver_roundabout_enter_ccw"
+
+            46 -> "maneuver_roundabout_exit_ccw"
 
             36 -> "maneuver_straight"
 
@@ -132,6 +148,33 @@ object GoogleFonts {
 
             else -> null
         }
+    }
+
+    /**
+     * Maps' roundabout icon for the exit [angle] (degrees travelled around it): in 45° steps from a sharp turn just after
+     * the entry, through straight at 180°, to a U-turn at 360°; counterclockwise ([dir] "ccw", right-hand traffic) the
+     * early exits are on the right, clockwise on the left. No angle: the generic icon.
+     */
+    private fun roundaboutByAngle(
+        dir: String,
+        angle: Int,
+    ): String {
+        val base = "maneuver_roundabout_enter_and_exit_$dir"
+        if (angle <= 0) return base
+        val near = if (dir == "ccw") "right" else "left"
+        val far = if (dir == "ccw") "left" else "right"
+        val turn =
+            when (((angle + 22) / 45).coerceIn(1, 8)) {
+                1 -> "sharp_$near"
+                2 -> "normal_$near"
+                3 -> "slight_$near"
+                4 -> "straight"
+                5 -> "slight_$far"
+                6 -> "normal_$far"
+                7 -> "sharp_$far"
+                else -> "u_turn"
+            }
+        return "${base}_$turn"
     }
 
     /** Family name (name ID 1, Windows platform) from a TrueType/OpenType font; null if not found. */

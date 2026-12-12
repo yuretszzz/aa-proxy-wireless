@@ -990,6 +990,15 @@ message NavigationManeuver {
     DESTINATION_STRAIGHT = 40;
     DESTINATION_LEFT = 41;
     DESTINATION_RIGHT = 42;
+    // Newer phones (Google Maps, 2026): the same numbers as androidx.car.app Maneuver.TYPE_*
+    ROUNDABOUT_ENTER_CW = 43;
+    ROUNDABOUT_EXIT_CW = 44;
+    ROUNDABOUT_ENTER_CCW = 45;
+    ROUNDABOUT_EXIT_CCW = 46;
+    FERRY_BOAT_LEFT = 47;
+    FERRY_BOAT_RIGHT = 48;
+    FERRY_TRAIN_LEFT = 49;
+    FERRY_TRAIN_RIGHT = 50;
   }
 
   optional int32 roundabout_exit_number = 2;
