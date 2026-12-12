@@ -462,7 +462,7 @@ object NavHud {
         return if (bar) {
             renderBar(viewW, viewH, s, dist, then, road, eta, lanes)
         } else {
-            renderColumn(viewH, s, dist, then, road, cue, eta, lanes)
+            renderColumn(viewH, s, dist, if (s.then > 0) ctx.getString(R.string.hud_next) else "", road, cue, eta, lanes)
         }
     }
 
@@ -480,7 +480,7 @@ object NavHud {
     /**
      * The card near a maneuver, laid out like Google Maps' own: lanes in a row across the top, then the turn on the left
      * and, beside it, the distance, the street (up to two lines), where it leads (road numbers as shields) and the arrival
-     * time; the "then" chip below it.
+     * time; below it, as Maps does, a darker tab "Then" with the next maneuver's icon.
      */
     private fun renderColumn(
         viewH: Int,
@@ -504,7 +504,7 @@ object NavHud {
         val icon = u - 2 * pad
         val textX = pad + icon + pad
         val textMax = maxW - textX - pad
-        val roadLines = wrap(road, roadP, textMax, 2)
+        val roadLines = wrapRich(road, roadP, textMax, 2)
         val laneH = u * 0.42f
         val laneW = laneH * 1.15f
         val w =
@@ -514,7 +514,7 @@ object NavHud {
                     // +2: the distance is then never ellipsized by a float rounding when this row sets the width
                     textX + big.measureText(dist) + pad + 2f,
                     lanes.size * laneW + 2 * pad,
-                    roadLines.maxOfOrNull { textX + roadP.measureText(it) + pad } ?: 0f,
+                    roadLines.maxOfOrNull { textX + minOf(richWidth(it, roadP), textMax) + pad } ?: 0f,
                     if (cue.isEmpty()) 0f else textX + richWidth(cue, cueP) + pad,
                     if (eta.isEmpty()) 0f else textX + etaP.measureText(eta) + pad,
                 ),
@@ -526,18 +526,22 @@ object NavHud {
         val bodyH = maxOf(u, textH + 2 * pad)
         val h = lanesH + bodyH
         val chipH = if (then.isEmpty()) 0f else chipP.fontSpacing + pad
-        val chipW = if (then.isEmpty()) 0f else chipP.measureText(then) + 2 * pad
+        val chipIcon = chipP.textSize * 1.15f
+        val chipW = if (then.isEmpty()) 0f else pad + chipP.measureText(then) + pad * 0.6f + chipIcon + pad
         // A margin on every side: the card keeps off the screen's edges wherever it is placed
         val bmp =
             Bitmap.createBitmap(
                 (2 * margin + maxOf(w, chipW)).toInt() + 1,
-                (2 * margin + h + (if (chipH > 0) pad * 0.5f + chipH else 0f)).toInt() + 1,
+                (2 * margin + h + chipH).toInt() + 1,
                 Bitmap.Config.ARGB_8888,
             )
         val c = Canvas(bmp)
         val box = RectF(margin, margin, margin + w, margin + h)
         val radius = u * 0.18f
-        c.drawRoundRect(box, radius, radius, fill(card))
+        // With the tab, the card's bottom left corner is square: the tab continues it
+        val r = radius
+        val bl = if (then.isEmpty()) r else 0f
+        c.drawPath(Path().apply { addRoundRect(box, floatArrayOf(r, r, r, r, r, r, bl, bl), Path.Direction.CW) }, fill(card))
 
         // Lanes across the top, evenly spread, the recommended ones bright
         if (lanes.isNotEmpty()) {
@@ -558,7 +562,7 @@ object NavHud {
         c.drawText(ellipsize(dist, big, tw), tx, y - big.fontMetrics.ascent, big)
         y += big.fontSpacing
         for (t in roadLines) {
-            c.drawText(t, tx, y - roadP.fontMetrics.ascent, roadP)
+            drawRich(c, t, tx, y - roadP.fontMetrics.ascent, roadP, tw)
             y += roadP.fontSpacing
         }
         if (cue.isNotEmpty()) {
@@ -567,11 +571,23 @@ object NavHud {
         }
         if (eta.isNotEmpty()) c.drawText(ellipsize(eta, etaP, tw), tx, y - etaP.fontMetrics.ascent, etaP)
 
-        // The "then" chip under the card
+        // The "Then" tab under the card: the word and the next maneuver's icon (Maps' own, else a glyph)
         if (then.isNotEmpty()) {
-            val chip = RectF(margin, box.bottom + pad * 0.5f, margin + chipW, box.bottom + pad * 0.5f + chipH)
-            c.drawRoundRect(chip, radius, radius, fill(chipColor))
-            c.drawCentered(then, chip.left + pad, chip.centerY(), chipP)
+            val chip = RectF(box.left, box.bottom, box.left + chipW, box.bottom + chipH)
+            c.drawPath(Path().apply { addRoundRect(chip, floatArrayOf(0f, 0f, 0f, 0f, r, r, r, r), Path.Direction.CW) }, fill(chipColor))
+            val base = chip.centerY() - (chipP.fontMetrics.ascent + chipP.fontMetrics.descent) / 2
+            c.drawText(then, chip.left + pad, base, chipP)
+            val ix = chip.left + pad + chipP.measureText(then) + pad * 0.6f
+            val ir = RectF(ix, chip.centerY() - chipIcon / 2, ix + chipIcon, chip.centerY() + chipIcon / 2)
+            val app = Overlay.app
+            val next = app?.let { a -> GoogleFonts.maneuverName(s.then)?.let { GoogleFonts.icon(a, it) } }
+            if (next != null) {
+                next.setTint(Color.WHITE)
+                next.setBounds(ir.left.toInt(), ir.top.toInt(), ir.right.toInt(), ir.bottom.toInt())
+                next.draw(c)
+            } else {
+                c.drawCentered(glyph(s.then, s.thenExit), ir.left, ir.centerY(), chipP)
+            }
         }
         return bmp
     }
@@ -616,11 +632,13 @@ object NavHud {
             if (dim) c.restore()
             x += icon + pad
         }
-        c.drawCentered(text, x, box.centerY(), big)
+        // One baseline for both, the distance's (centered): centering each by its own size would misalign them
+        val base = box.centerY() - (big.fontMetrics.ascent + big.fontMetrics.descent) / 2
+        c.drawText(text, x, base, big)
         x += big.measureText(text)
         if (eta.isNotEmpty()) {
             x += pad
-            c.drawCentered(eta, x, box.centerY(), etaP)
+            c.drawText(eta, x, base, etaP)
             x += etaP.measureText(eta)
         }
         if (stale) {
@@ -642,12 +660,14 @@ object NavHud {
     private class Shield(
         val label: String,
         val color: Int,
+        // A shield's outline (flat top, rounded bottom), as Maps draws national roads; else a rounded rectangle
+        val badge: Boolean = false,
     )
 
     private fun shield(word: String): Shield? =
         when {
             ROAD_E.matches(word) -> Shield(word, Color.rgb(30, 123, 58))
-            ROAD_DN.matches(word) -> Shield(ROAD_DN.matchEntire(word)!!.groupValues[1], Color.rgb(198, 40, 40))
+            ROAD_DN.matches(word) -> Shield(ROAD_DN.matchEntire(word)!!.groupValues[1], Color.rgb(198, 40, 40), badge = true)
             else -> null
         }
 
@@ -667,6 +687,28 @@ object NavHud {
             .sumOf { w ->
                 (shield(w)?.let { shieldWidth(it, p) } ?: p.measureText(w)).toDouble()
             }.toFloat() + space * (text.split(' ').count { it.isNotEmpty() } - 1).coerceAtLeast(0)
+    }
+
+    /** Up to [maxLines] lines of [text] by words, measured with shields; the last one takes the rest (drawn ellipsized). */
+    private fun wrapRich(
+        text: String,
+        p: Paint,
+        max: Float,
+        maxLines: Int,
+    ): List<String> {
+        val lines = ArrayList<String>()
+        var cur = ""
+        for (w in text.split(' ').filter { it.isNotEmpty() }) {
+            val cand = if (cur.isEmpty()) w else "$cur $w"
+            if (cur.isEmpty() || lines.size == maxLines - 1 || richWidth(cand, p) <= max) {
+                cur = cand
+            } else {
+                lines += cur
+                cur = w
+            }
+        }
+        if (cur.isNotEmpty()) lines += cur
+        return lines
     }
 
     /** One line of [text] at [baseline], road numbers as shields, ellipsized within [max]. */
@@ -695,11 +737,26 @@ object NavHud {
             if (sh != null) {
                 val r = RectF(x, baseline + fm.ascent * 0.9f, x + ww, baseline + fm.descent * 0.9f)
                 val rad = p.textSize * 0.18f
-                c.drawRoundRect(r, rad, rad, fill(sh.color))
-                c.drawRoundRect(
-                    r,
-                    rad,
-                    rad,
+                val outline =
+                    Path().apply {
+                        if (sh.badge) {
+                            // Flat top with rounded corners, straight sides, then curving in to a point at the bottom
+                            val side = r.top + r.height() * 0.55f
+                            moveTo(r.left, r.top + rad)
+                            quadTo(r.left, r.top, r.left + rad, r.top)
+                            lineTo(r.right - rad, r.top)
+                            quadTo(r.right, r.top, r.right, r.top + rad)
+                            lineTo(r.right, side)
+                            quadTo(r.right, r.bottom - r.height() * 0.1f, r.centerX(), r.bottom)
+                            quadTo(r.left, r.bottom - r.height() * 0.1f, r.left, side)
+                            close()
+                        } else {
+                            addRoundRect(r, rad, rad, Path.Direction.CW)
+                        }
+                    }
+                c.drawPath(outline, fill(sh.color))
+                c.drawPath(
+                    outline,
                     fill(Color.argb(170, 255, 255, 255)).apply {
                         style = Paint.Style.STROKE
                         strokeWidth = p.textSize * 0.06f
@@ -784,11 +841,17 @@ object NavHud {
         combined: Boolean,
     ): Pair<String, Float>? =
         when (shape) {
-            1 -> (if (combined) "lane_straight_tall" else "lane_straight") to 0.5f
+            // Straight is always the tall one: as in Maps, every straight arrow of the row has one height
+            1 -> "lane_straight_tall" to 0.5f
+
             2, 3 -> (if (combined) "lane_slight_tall" else "lane_slight") to 0.25f
+
             4, 5 -> (if (combined) "lane_normal_short" else "lane_normal") to 0.25f
+
             6, 7 -> if (combined) "lane_sharp_short" to 0.375f else "lane_sharp" to 0.25f
+
             8, 9 -> if (combined) "lane_uturn_short" to 0.375f else "lane_uturn" to 0.25f
+
             else -> null
         }
 
@@ -877,28 +940,6 @@ object NavHud {
             path.lineTo(ex + (head * kotlin.math.cos(a)).toFloat(), ey + (head * kotlin.math.sin(a)).toFloat())
         }
         return path
-    }
-
-    /** Up to [maxLines] lines of [text] within [max] px; the last one ellipsized. */
-    private fun wrap(
-        text: String,
-        p: Paint,
-        max: Float,
-        maxLines: Int,
-    ): List<String> {
-        if (text.isEmpty()) return emptyList()
-        val lines = ArrayList<String>()
-        var rest = text
-        while (rest.isNotEmpty() && lines.size < maxLines - 1) {
-            val n = p.breakText(rest, true, max, null)
-            if (n >= rest.length) break
-            // Break at the last space that fits, else mid-word
-            val cut = rest.lastIndexOf(' ', n).takeIf { it > 0 } ?: n
-            lines += rest.substring(0, cut).trim()
-            rest = rest.substring(cut).trim()
-        }
-        if (rest.isNotEmpty()) lines += ellipsize(rest, p, max)
-        return lines
     }
 
     private fun ellipsize(

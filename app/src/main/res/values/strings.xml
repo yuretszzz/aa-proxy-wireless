@@ -62,6 +62,7 @@
 	<string name="hud_street_desc">Adds the street of the next maneuver below the distance.</string>
 	<string name="hud_eta">Arrive %1$s</string>
 	<string name="hud_then">then %1$s</string>
+	<string name="hud_next">Then</string>
 	<string name="hud_eta_title">Arrival time</string>
 	<string name="hud_eta_desc">Adds the estimated arrival time below the distance, when the navigation app reports it.</string>
 	<string name="hud_mini">Small chip between maneuvers</string>
