@@ -31,6 +31,7 @@ class Prefs(
     var carAddress: String?
         get() = sp.getString("carAddress", null)
         set(v) = sp.edit { putString("carAddress", v) }
+
     // host:port of the test head unit (Diagnostics); used only by "Start test session"
     var testHeadUnit: String
         get() = sp.getString("testHeadUnit", null) ?: "127.0.0.1:5000"
@@ -61,6 +62,16 @@ class Prefs(
     var navHudKeep by flag(true)
     var navHudBar by flag()
     var navHudGreen by flag(true)
+
+    // Between maneuvers a small chip (turn + distance) shows the route is alive; the card grows from it near a maneuver
+    var navHudMini by flag(true)
+    var navHudMiniEta by flag()
+
+    // A Google Maps sound (res/raw name) when the card appears for a maneuver
+    var navHudSound by flag()
+    var navHudSoundName: String
+        get() = sp.getString("navHudSoundName", null) ?: "da_traffic_report_ding_dong"
+        set(v) = sp.edit { putString("navHudSoundName", v) }
     var navHudDistance: Int
         get() = sp.getInt("navHudDistance", 500)
         set(v) = sp.edit { putInt("navHudDistance", v) }

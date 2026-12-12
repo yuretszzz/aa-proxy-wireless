@@ -57,7 +57,6 @@ object Overlay {
     internal var image: Image? = null
         private set
 
-
     private val main = Handler(Looper.getMainLooper())
     private val timer = Runnable(::hide)
 
@@ -247,6 +246,8 @@ object Overlay {
         thenExit: Int,
         lanes: String,
         night: Boolean,
+        cue: String,
+        rerouting: Boolean,
     ) = NavHud.update(
         active,
         maneuver,
@@ -263,6 +264,8 @@ object Overlay {
         thenExit,
         lanes.split(',').mapNotNull { it.toIntOrNull(16) }.toIntArray(),
         night,
+        cue,
+        rerouting,
     )
 
     @Suppress("unused") // JNI upcall

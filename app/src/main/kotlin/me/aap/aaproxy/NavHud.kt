@@ -10,8 +10,8 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Handler
-import android.os.SystemClock
 import android.os.Looper
+import android.os.SystemClock
 import android.text.format.DateFormat
 import android.util.Log
 import java.util.Date
@@ -43,6 +43,12 @@ object NavHud {
     // Re-shows the current image before TIMEOUT_MS runs out while the route is active
     private const val KEEP_ALIVE_MS = 30_000L
     private const val BLANK = "blank"
+
+    // No state from the core for this long (it sends one at least every 5 s while the phone does): the data is stale
+    private const val STALE_MS = 15_000L
+
+    // Re-evaluates staleness while a route is active
+    private const val TICK_MS = 5_000L
     private val blank: Bitmap by lazy { Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888) }
     private val keepAlive =
         Runnable {
@@ -70,6 +76,8 @@ object NavHud {
         val thenExit: Int,
         val lanes: IntArray,
         val night: Boolean,
+        val cue: String,
+        val rerouting: Boolean,
         // When this state arrived, for an arrival time computed from arrivalSeconds
         val at: Long = System.currentTimeMillis(),
     )
@@ -100,16 +108,51 @@ object NavHud {
         thenExit: Int,
         lanes: IntArray,
         night: Boolean,
+        cue: String,
+        rerouting: Boolean,
     ) {
-        val s = State(active, maneuver, exit, road, meters, seconds, value, unit, image, arrivalSeconds, eta, then, thenExit, lanes, night)
+        val s =
+            State(
+                active,
+                maneuver,
+                exit,
+                road,
+                meters,
+                seconds,
+                value,
+                unit,
+                image,
+                arrivalSeconds,
+                eta,
+                then,
+                thenExit,
+                lanes,
+                night,
+                cue,
+                rerouting,
+            )
         main.post {
             state = s
+            updatedAt = SystemClock.elapsedRealtime()
             refresh()
+            main.removeCallbacks(tick)
+            if (s.active) main.postDelayed(tick, TICK_MS)
         }
     }
 
+    // Main thread: when the core last sent a state; the maneuver the sound last played for
+    private var updatedAt = 0L
+    private var soundFor: String? = null
+    private val tick: Runnable =
+        Runnable {
+            refresh()
+            if (state?.active == true) main.postDelayed(tick, TICK_MS)
+        }
+
     /** Main thread: the session ended. */
     fun reset() {
+        main.removeCallbacks(tick)
+        soundFor = null
         state = null
         turn = null
         turnBytes = null
@@ -121,29 +164,39 @@ object NavHud {
         val app = Overlay.app ?: return
         val prefs = Prefs(app)
         val s = state
-        if (!prefs.navHud || !prefs.navHudShow || s == null || !s.active) return hide()
+        if (!prefs.navHud || !prefs.navHudShow || s == null || !s.active) {
+            soundFor = null
+            return hide()
+        }
         // Only over chosen apps: hide unless the car screen shows one of them. Falls open if the service is off.
         if (prefs.navHudOnlyApps && WindowProbe.connected) {
             val car = Overlay.carApp
             if (car != null && car !in prefs.navHudApps) return hide()
         }
+        // Stale: the phone stopped sending (navigation crashed, the session stalls); the chip says so instead of a card
+        val stale = SystemClock.elapsedRealtime() - updatedAt > STALE_MS
         // Primary: time to the maneuver (adapts to speed, so it warns earlier on the highway). Distance is a floor:
         // the hint always appears near the turn, even when stopped (large time) or when the car sends no time.
-        val near = s.seconds in 1..prefs.navHudSeconds || s.meters in 0..prefs.navHudDistance
-        if (!near) {
+        val near =
+            !stale && !s.rerouting && (s.seconds in 1..prefs.navHudSeconds || s.meters in 0..prefs.navHudDistance)
+        if (near) chime(app, prefs, s)
+        if (!near && !prefs.navHudMini) {
             if (!prefs.navHudKeep) return hide()
             // Every switch of the overlay makes Android Auto flash its navigation full screen, so between maneuvers
             // the transcoder keeps running with a blank image until the route ends
-            val stale = SystemClock.elapsedRealtime() - shownAt >= KEEP_ALIVE_MS
-            if (key != BLANK || Overlay.hud !== shown || shown == null || stale) {
+            val old = SystemClock.elapsedRealtime() - shownAt >= KEEP_ALIVE_MS
+            if (key != BLANK || Overlay.hud !== shown || shown == null || old) {
                 key = BLANK
                 showHud(blank, 0f, 0f)
             }
             return
         }
         val street = prefs.navHudStreet
-        val eta = if (prefs.navHudEta) eta(app, s) else ""
-        val k = "${s.maneuver}|${s.exit}|${s.value}|${s.unit}|${s.meters}|${if (street) s.road else ""}|$eta|${s.then}|${s.thenExit}|${s.lanes.contentToString()}|${s.image.size}|${prefs.navHudBar}|${prefs.navHudGreen}|${s.night}|${prefs.navHudX}|${prefs.navHudY}"
+        val eta = if (near) (if (prefs.navHudEta) eta(app, s) else "") else (if (prefs.navHudMiniEta) etaTime(app, s) else "")
+        val k =
+            "${if (near) "card" else "chip"}|$stale|${s.rerouting}|${s.maneuver}|${s.exit}|${s.value}|${s.unit}|${s.meters}|" +
+                "${if (street) s.road + "|" + s.cue else ""}|$eta|${s.then}|${s.thenExit}|${s.lanes.contentToString()}|" +
+                "${s.image.size}|${prefs.navHudBar}|${prefs.navHudGreen}|${s.night}|${prefs.navHudX}|${prefs.navHudY}"
         // Unchanged picture: keep it, but re-show every KEEP_ALIVE_MS so its overlay countdown never expires
         if (k == key && Overlay.hud === shown && shown != null) {
             if (SystemClock.elapsedRealtime() - shownAt >= KEEP_ALIVE_MS) {
@@ -157,11 +210,37 @@ object NavHud {
         val green = prefs.navHudGreen
         // Google Maps' colors, but swapped: Google darkens its card by day for contrast with the bright map; over video
         // a light card at night glares, so here the teal card is for day and the near-black one for night
-        card = if (!green) GREY else if (s.night) GREEN else TEAL
-        chipColor = if (!green) GREEN_CHIP else if (s.night) GREEN_CHIP else TEAL_CHIP
-        secondary = if (!green) SECONDARY else if (s.night) SECONDARY_ON_GREEN else SECONDARY_ON_TEAL
+        card =
+            if (!green) {
+                GREY
+            } else if (s.night) {
+                GREEN
+            } else {
+                TEAL
+            }
+        chipColor =
+            if (!green) {
+                GREEN_CHIP
+            } else if (s.night) {
+                GREEN_CHIP
+            } else {
+                TEAL_CHIP
+            }
+        secondary =
+            if (!green) {
+                SECONDARY
+            } else if (s.night) {
+                SECONDARY_ON_GREEN
+            } else {
+                SECONDARY_ON_TEAL
+            }
         fonts(app)
-        val b = render(app, s, street, eta, prefs.navHudBar) ?: return hide()
+        val b =
+            if (near) {
+                render(app, s, street, eta, prefs.navHudBar)
+            } else {
+                renderChip(app, s, stale, eta, prefs.navHudBar)
+            } ?: return hide()
         key = k
         showHud(b, prefs.navHudX / 100f, prefs.navHudY / 100f)
     }
@@ -210,13 +289,20 @@ object NavHud {
     ): String =
         when {
             t == TYPE_DESTINATION || t in TYPE_DESTINATION_STRAIGHT..42 -> "⚑"
+
             t == TYPE_STRAIGHT || t == TYPE_DEPART || t == TYPE_NAME_CHANGE -> "↑"
+
             t in 30..35 -> (if (t == 32 || t == 33) "↻" else "↺") + (if (exit > 0) exit else "")
+
             t == 11 || t == 19 -> "↶"
+
             t == 12 || t == 20 -> "↷"
+
             // KEEP_LEFT, *_LEFT: odd values from 3 to 27
             t in 3..27 && t % 2 == 1 -> "↰"
+
             t in 4..28 && t % 2 == 0 -> "↱"
+
             else -> "↑"
         }
 
@@ -233,6 +319,29 @@ object NavHud {
             }
         return if (t.isEmpty()) "" else ctx.getString(R.string.hud_eta, t)
     }
+
+    /** Plays the chosen Google Maps sound once per maneuver, when its card first appears (if enabled). */
+    private fun chime(
+        ctx: Context,
+        prefs: Prefs,
+        s: State,
+    ) {
+        val step = "${s.maneuver}|${s.exit}|${s.road}"
+        if (step == soundFor) return
+        soundFor = step
+        if (prefs.navHudSound) NavSound.play(ctx, prefs.navHudSoundName)
+    }
+
+    /** The bare arrival time ("19:09") for the chip; empty if unknown. */
+    private fun etaTime(
+        ctx: Context,
+        s: State,
+    ): String =
+        if (s.arrivalSeconds > 0) {
+            DateFormat.getTimeFormat(ctx).format(Date(s.at + s.arrivalSeconds * 1000L))
+        } else {
+            s.eta.trim()
+        }
 
     private fun distance(
         ctx: Context,
@@ -273,6 +382,7 @@ object NavHud {
     private var card = GREEN
     private var chipColor = GREEN_CHIP
     private var secondary = SECONDARY_ON_GREEN
+
     // Google Sans from the installed Google Maps (GoogleFonts), else the system font; set per render
     private var bold: Typeface = Typeface.DEFAULT_BOLD
     private var medium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -346,17 +456,31 @@ object NavHud {
         val dist = distance(ctx, s)
         val then = if (s.then > 0) ctx.getString(R.string.hud_then, glyph(s.then, s.thenExit)) else ""
         val road = if (street) s.road.trim() else ""
+        // The cue often repeats the road and adds where it leads ("... Toward DN2 E60 ..."): only that rest, as Maps shows
+        val cue = if (street) cueRest(s.road.trim(), s.cue.trim()) else ""
         val lanes = s.lanes.filter { it and 0xffff != 0 }
         return if (bar) {
             renderBar(viewW, viewH, s, dist, then, road, eta, lanes)
         } else {
-            renderColumn(viewH, s, dist, then, road, eta, lanes)
+            renderColumn(viewH, s, dist, then, road, cue, eta, lanes)
         }
     }
 
+    /** What [cue] adds to [road]: empty if it only repeats it. */
+    private fun cueRest(
+        road: String,
+        cue: String,
+    ): String =
+        when {
+            cue.isEmpty() || cue == road -> ""
+            road.isNotEmpty() && cue.startsWith(road) -> cue.substring(road.length).trim()
+            else -> cue
+        }
+
     /**
-     * A narrow card at the left edge, nearest the driver, in tiers: turn + distance, lanes, street (up to two lines),
-     * arrival time; the "then" chip below it, as in Google Maps.
+     * The card near a maneuver, laid out like Google Maps' own: lanes in a row across the top, then the turn on the left
+     * and, beside it, the distance, the street (up to two lines), where it leads (road numbers as shields) and the arrival
+     * time; the "then" chip below it.
      */
     private fun renderColumn(
         viewH: Int,
@@ -364,33 +488,43 @@ object NavHud {
         dist: String,
         then: String,
         road: String,
+        cue: String,
         eta: String,
         lanes: List<Int>,
     ): Bitmap {
         val u = (viewH * 0.16f).coerceIn(64f, 260f) // the turn row's height
         val pad = u * 0.12f
         val margin = u * 0.15f
-        val maxW = u * 2.6f
+        val maxW = u * 3.2f
         val big = paint(u * 0.42f, bold)
-        val roadP = paint(u * 0.22f, medium)
+        val roadP = paint(u * 0.24f, medium)
+        val cueP = paint(u * 0.2f, regular, secondary)
         val etaP = paint(u * 0.2f, regular, secondary)
         val chipP = paint(u * 0.22f, medium)
         val icon = u - 2 * pad
-        val roadLines = wrap(road, roadP, maxW - 2 * pad, 2)
-        val laneH = u * 0.38f
+        val textX = pad + icon + pad
+        val textMax = maxW - textX - pad
+        val roadLines = wrap(road, roadP, textMax, 2)
+        val laneH = u * 0.42f
+        val laneW = laneH * 1.15f
         val w =
             minOf(
                 maxW,
                 maxOf(
                     // +2: the distance is then never ellipsized by a float rounding when this row sets the width
-                    pad + icon + pad + big.measureText(dist) + pad + 2f,
-                    lanes.size * laneH * 0.8f + 2 * pad,
-                    roadLines.maxOfOrNull { roadP.measureText(it) + 2 * pad } ?: 0f,
-                    if (eta.isEmpty()) 0f else etaP.measureText(eta) + 2 * pad,
+                    textX + big.measureText(dist) + pad + 2f,
+                    lanes.size * laneW + 2 * pad,
+                    roadLines.maxOfOrNull { textX + roadP.measureText(it) + pad } ?: 0f,
+                    if (cue.isEmpty()) 0f else textX + richWidth(cue, cueP) + pad,
+                    if (eta.isEmpty()) 0f else textX + etaP.measureText(eta) + pad,
                 ),
             )
-        val textH = roadLines.size * roadP.fontSpacing + (if (eta.isEmpty()) 0f else etaP.fontSpacing)
-        val h = u + (if (lanes.isEmpty()) 0f else laneH + pad) + textH + (if (textH > 0) pad else 0f)
+        val lanesH = if (lanes.isEmpty()) 0f else laneH + pad
+        val textH =
+            big.fontSpacing + roadLines.size * roadP.fontSpacing + (if (cue.isEmpty()) 0f else cueP.fontSpacing) +
+                (if (eta.isEmpty()) 0f else etaP.fontSpacing)
+        val bodyH = maxOf(u, textH + 2 * pad)
+        val h = lanesH + bodyH
         val chipH = if (then.isEmpty()) 0f else chipP.fontSpacing + pad
         val chipW = if (then.isEmpty()) 0f else chipP.measureText(then) + 2 * pad
         // A margin on every side: the card keeps off the screen's edges wherever it is placed
@@ -405,29 +539,33 @@ object NavHud {
         val radius = u * 0.18f
         c.drawRoundRect(box, radius, radius, fill(card))
 
-        // Tier 1: the turn and its distance
-        drawTurn(c, s, RectF(box.left + pad, box.top + pad, box.left + pad + icon, box.top + pad + icon))
-        val distX = box.left + pad + icon + pad
-        c.drawCentered(ellipsize(dist, big, box.right - pad - distX), distX, box.top + u / 2, big)
-        var y = box.top + u
-
-        // Tier 2: lanes, the recommended ones bright
+        // Lanes across the top, evenly spread, the recommended ones bright
         if (lanes.isNotEmpty()) {
-            val lw = minOf(laneH * 0.8f, (w - 2 * pad) / lanes.size)
-            var x = box.left + pad
+            val slot = minOf(laneW * 1.4f, (w - 2 * pad) / lanes.size)
+            var x = box.left + (w - slot * lanes.size) / 2
             for (l in lanes) {
-                drawLane(c, RectF(x, y, x + lw, y + laneH), l)
-                x += lw
+                drawLane(c, RectF(x, box.top + pad, x + slot, box.top + pad + laneH), l)
+                x += slot
             }
-            y += laneH + pad
         }
 
-        // Tiers 3+: street, arrival
+        // The turn, centered on the body; the text beside it
+        val bodyTop = box.top + lanesH
+        drawTurn(c, s, RectF(box.left + pad, bodyTop + (bodyH - icon) / 2, box.left + pad + icon, bodyTop + (bodyH + icon) / 2))
+        val tx = box.left + textX
+        val tw = box.right - pad - tx
+        var y = bodyTop + (bodyH - textH) / 2
+        c.drawText(ellipsize(dist, big, tw), tx, y - big.fontMetrics.ascent, big)
+        y += big.fontSpacing
         for (t in roadLines) {
-            c.drawText(t, box.left + pad, y - roadP.fontMetrics.ascent, roadP)
+            c.drawText(t, tx, y - roadP.fontMetrics.ascent, roadP)
             y += roadP.fontSpacing
         }
-        if (eta.isNotEmpty()) c.drawText(ellipsize(eta, etaP, w - 2 * pad), box.left + pad, y - etaP.fontMetrics.ascent, etaP)
+        if (cue.isNotEmpty()) {
+            drawRich(c, cue, tx, y - cueP.fontMetrics.ascent, cueP, tw)
+            y += cueP.fontSpacing
+        }
+        if (eta.isNotEmpty()) c.drawText(ellipsize(eta, etaP, tw), tx, y - etaP.fontMetrics.ascent, etaP)
 
         // The "then" chip under the card
         if (then.isNotEmpty()) {
@@ -436,6 +574,148 @@ object NavHud {
             c.drawCentered(then, chip.left + pad, chip.centerY(), chipP)
         }
         return bmp
+    }
+
+    /**
+     * The chip between maneuvers: the next turn small and its distance (and the arrival time, if chosen), at the card's
+     * place, so the card grows out of it. Stale data dims it and adds a "!"; while rerouting it says so.
+     */
+    private fun renderChip(
+        ctx: Context,
+        s: State,
+        stale: Boolean,
+        eta: String,
+        bar: Boolean,
+    ): Bitmap {
+        val viewH = Overlay.viewHeight.takeIf { it > 0 } ?: 720
+        val u = (viewH * 0.16f).coerceIn(64f, 260f)
+        val hm = if (bar) (viewH * 0.085f).coerceIn(40f, 140f) else u * 0.5f
+        val pad = hm * 0.18f
+        // The card's margin, so both line up at the same edge
+        val margin = if (bar) 0f else u * 0.15f
+        val icon = hm - 2 * pad
+        val text = if (s.rerouting) ctx.getString(R.string.hud_rerouting) else distance(ctx, s)
+        val dim = stale || s.rerouting
+        val big = paint(hm * 0.5f, bold, if (dim) secondary else Color.WHITE)
+        val etaP = paint(hm * 0.38f, regular, secondary)
+        val warnW = if (stale) hm * 0.62f else 0f
+        val turnW = if (s.rerouting) 0f else icon + pad
+        val w =
+            pad + turnW + big.measureText(text) + (if (eta.isEmpty()) 0f else pad + etaP.measureText(eta)) +
+                (if (stale) pad * 0.6f + warnW else 0f) + pad
+        val bmp = Bitmap.createBitmap((2 * margin + w).toInt() + 1, (2 * margin + hm).toInt() + 1, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val box = RectF(margin, margin, margin + w, margin + hm)
+        val bg = if (dim) Color.argb(Color.alpha(card) * 2 / 3, Color.red(card), Color.green(card), Color.blue(card)) else card
+        c.drawRoundRect(box, hm * 0.3f, hm * 0.3f, fill(bg))
+        var x = box.left + pad
+        if (!s.rerouting) {
+            val r = RectF(x, box.top + pad, x + icon, box.top + pad + icon)
+            if (dim) c.saveLayerAlpha(r, 150)
+            drawTurn(c, s, r)
+            if (dim) c.restore()
+            x += icon + pad
+        }
+        c.drawCentered(text, x, box.centerY(), big)
+        x += big.measureText(text)
+        if (eta.isNotEmpty()) {
+            x += pad
+            c.drawCentered(eta, x, box.centerY(), etaP)
+            x += etaP.measureText(eta)
+        }
+        if (stale) {
+            // An amber disc with "!": the phone stopped sending navigation data
+            x += pad * 0.6f
+            val r = warnW / 2
+            c.drawCircle(x + r, box.centerY(), r, fill(Color.rgb(251, 188, 4)))
+            val wp = paint(warnW * 0.8f, bold, Color.BLACK).apply { textAlign = Paint.Align.CENTER }
+            c.drawCentered("!", x + r, box.centerY(), wp)
+        }
+        return bmp
+    }
+
+    // Road numbers drawn as shields, like Google Maps: E-roads green, Romanian national roads (DN) red with the number.
+    // Others stay text until seen how Maps shows them.
+    private val ROAD_E = Regex("E\\d{1,3}")
+    private val ROAD_DN = Regex("DN(\\d{1,3}[A-Z]?)")
+
+    private class Shield(
+        val label: String,
+        val color: Int,
+    )
+
+    private fun shield(word: String): Shield? =
+        when {
+            ROAD_E.matches(word) -> Shield(word, Color.rgb(30, 123, 58))
+            ROAD_DN.matches(word) -> Shield(ROAD_DN.matchEntire(word)!!.groupValues[1], Color.rgb(198, 40, 40))
+            else -> null
+        }
+
+    private fun shieldWidth(
+        sh: Shield,
+        p: Paint,
+    ) = p.measureText(sh.label) + p.textSize * 0.5f
+
+    private fun richWidth(
+        text: String,
+        p: Paint,
+    ): Float {
+        val space = p.measureText(" ")
+        return text
+            .split(' ')
+            .filter { it.isNotEmpty() }
+            .sumOf { w ->
+                (shield(w)?.let { shieldWidth(it, p) } ?: p.measureText(w)).toDouble()
+            }.toFloat() + space * (text.split(' ').count { it.isNotEmpty() } - 1).coerceAtLeast(0)
+    }
+
+    /** One line of [text] at [baseline], road numbers as shields, ellipsized within [max]. */
+    private fun drawRich(
+        c: Canvas,
+        text: String,
+        x0: Float,
+        baseline: Float,
+        p: Paint,
+        max: Float,
+    ) {
+        val space = p.measureText(" ")
+        val ell = p.measureText("…")
+        val fm = p.fontMetrics
+        var x = x0
+        val words = text.split(' ').filter { it.isNotEmpty() }
+        for (word in words) {
+            val sh = shield(word)
+            val ww = sh?.let { shieldWidth(it, p) } ?: p.measureText(word)
+            if (x + ww > x0 + max) {
+                // No room for this word: what fits of it, else just the ellipsis
+                val room = x0 + max - x
+                if (sh == null && room > ell * 2) c.drawText(ellipsize(word, p, room), x, baseline, p) else c.drawText("…", x, baseline, p)
+                return
+            }
+            if (sh != null) {
+                val r = RectF(x, baseline + fm.ascent * 0.9f, x + ww, baseline + fm.descent * 0.9f)
+                val rad = p.textSize * 0.18f
+                c.drawRoundRect(r, rad, rad, fill(sh.color))
+                c.drawRoundRect(
+                    r,
+                    rad,
+                    rad,
+                    fill(Color.argb(170, 255, 255, 255)).apply {
+                        style = Paint.Style.STROKE
+                        strokeWidth = p.textSize * 0.06f
+                    },
+                )
+                val sp =
+                    Paint(p).apply {
+                        color = Color.WHITE
+                        typeface = medium
+                    }
+                c.drawText(sh.label, x + p.textSize * 0.25f, baseline, sp)
+            } else {
+                c.drawText(word, x, baseline, p)
+            }
+            x += ww + space
+        }
     }
 
     /** A thin full-width strip at the top, like a status bar: turn, distance, lanes, then, street ... arrival. */
@@ -466,7 +746,7 @@ object NavHud {
         x += big.measureText(dist) + pad * 1.5f
         if (lanes.isNotEmpty()) {
             val laneH = hb * 0.78f
-            val lw = laneH * 0.8f
+            val lw = laneH * 1.15f
             for (l in lanes) {
                 drawLane(c, RectF(x, cy - laneH / 2, x + lw, cy + laneH / 2), l)
                 x += lw
@@ -494,39 +774,61 @@ object NavHud {
         return bmp
     }
 
-    /** One lane: every allowed direction dim, the recommended ones white. */
+    /**
+     * Google Maps' lane icon for a direction: alone a lane gets the full icon; with others, straight and slight ones are
+     * tall and turns short, so that all of them branch off one stem. [Pair.second]: where the icon's stem is, as a share
+     * of its width (the icons point right; left ones are mirrored).
+     */
+    private fun laneIcon(
+        shape: Int,
+        combined: Boolean,
+    ): Pair<String, Float>? =
+        when (shape) {
+            1 -> (if (combined) "lane_straight_tall" else "lane_straight") to 0.5f
+            2, 3 -> (if (combined) "lane_slight_tall" else "lane_slight") to 0.25f
+            4, 5 -> (if (combined) "lane_normal_short" else "lane_normal") to 0.25f
+            6, 7 -> if (combined) "lane_sharp_short" to 0.375f else "lane_sharp" to 0.25f
+            8, 9 -> if (combined) "lane_uturn_short" to 0.375f else "lane_uturn" to 0.25f
+            else -> null
+        }
+
+    /** One lane, its directions branching off one stem at [r]'s center: every allowed one dim, the recommended white. */
     private fun drawLane(
         c: Canvas,
         r: RectF,
         lane: Int,
     ) {
         val hl = lane ushr 16
+        val shapes = (1..9).filter { lane and (1 shl it) != 0 }
+        val combined = shapes.size > 1
         val p =
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
-                strokeWidth = r.width() * 0.11f
+                strokeWidth = r.height() * 0.09f
                 strokeCap = Paint.Cap.ROUND
                 strokeJoin = Paint.Join.ROUND
             }
         val app = Overlay.app
         // Dim first, so recommended arrows are drawn on top
         for (pass in 0..1) {
-            for (shape in 1..9) {
-                if (lane and (1 shl shape) == 0) continue
+            for (shape in shapes) {
                 val on = hl and (1 shl shape) != 0
                 if (on != (pass == 1)) continue
                 val color = if (on) Color.WHITE else Color.argb(110, 255, 255, 255)
                 // Google Maps' lane icon if available, else a drawn arrow
-                val g = GoogleFonts.laneName(shape)
+                val g = laneIcon(shape, combined)
                 val icon = if (app != null && g != null) GoogleFonts.icon(app, g.first) else null
-                if (icon != null && g != null) {
+                if (icon != null && g != null && icon.intrinsicWidth > 0 && icon.intrinsicHeight > 0) {
                     icon.setTint(color)
-                    val side = minOf(r.width(), r.height())
-                    val l = r.centerX() - side / 2
-                    val t = r.centerY() - side / 2
-                    icon.setBounds(l.toInt(), t.toInt(), (l + side).toInt(), (t + side).toInt())
+                    val ih = r.height()
+                    val iw = ih * icon.intrinsicWidth / icon.intrinsicHeight
+                    // Left directions (even shapes) are the right-pointing icons mirrored: their stem moves to 1 - share
+                    val mirror = shape % 2 == 0
+                    val stem = (if (mirror) 1 - g.second else g.second) * iw
+                    val left = r.centerX() - stem
+                    icon.setBounds(left.toInt(), r.top.toInt(), (left + iw).toInt(), r.bottom.toInt())
                     c.save()
-                    if (g.second) c.scale(-1f, 1f, r.centerX(), r.centerY())
+                    if (mirror) c.scale(-1f, 1f, left + iw / 2, r.centerY())
                     icon.draw(c)
                     c.restore()
                 } else {

@@ -80,52 +80,59 @@ object GoogleFonts {
         val side = if (type % 2 == 1) "left" else "right"
         return when (type) {
             1 -> "maneuver_depart"
+
             2 -> "maneuver_name_change"
+
             3, 4 -> "maneuver_keep_$side"
+
             5, 6 -> "maneuver_turn_slight_$side"
+
             7, 8 -> "maneuver_turn_normal_$side"
+
             9, 10 -> "maneuver_turn_sharp_$side"
+
             11, 12 -> "maneuver_u_turn_$side"
+
             13, 14 -> "maneuver_on_ramp_slight_$side"
+
             15, 16 -> "maneuver_on_ramp_normal_$side"
+
             17, 18 -> "maneuver_on_ramp_sharp_$side"
+
             19, 20 -> "maneuver_on_ramp_u_turn_$side"
+
             21, 22 -> "maneuver_off_ramp_slight_$side"
+
             23, 24 -> "maneuver_off_ramp_normal_$side"
+
             25, 26 -> "maneuver_fork_$side"
+
             27, 28 -> "maneuver_merge_$side"
+
             29 -> "maneuver_merge"
+
             // Right-hand traffic: counterclockwise
             30 -> "maneuver_roundabout_enter_ccw"
+
             31 -> "maneuver_roundabout_exit_ccw"
+
             32, 33 -> "maneuver_roundabout_enter_and_exit_cw"
+
             34, 35 -> "maneuver_roundabout_enter_and_exit_ccw"
+
             36 -> "maneuver_straight"
+
             39 -> "maneuver_destination"
+
             40 -> "maneuver_destination_straight"
+
             41 -> "maneuver_destination_left"
+
             42 -> "maneuver_destination_right"
+
             else -> null
         }
     }
-
-    /**
-     * Google Maps' lane icon for a `LaneDirection.Shape`, and whether to mirror it: Maps draws lanes turning right
-     * (lane_slight/normal/sharp/uturn), left ones are their mirror images.
-     */
-    fun laneName(shape: Int): Pair<String, Boolean>? =
-        when (shape) {
-            1 -> "lane_straight" to false
-            2 -> "lane_slight" to true
-            3 -> "lane_slight" to false
-            4 -> "lane_normal" to true
-            5 -> "lane_normal" to false
-            6 -> "lane_sharp" to true
-            7 -> "lane_sharp" to false
-            8 -> "lane_uturn" to true
-            9 -> "lane_uturn" to false
-            else -> null
-        }
 
     /** Family name (name ID 1, Windows platform) from a TrueType/OpenType font; null if not found. */
     private fun family(font: ByteArray): String? {

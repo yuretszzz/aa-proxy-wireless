@@ -19,6 +19,9 @@ const MAX_MSG: usize = 1 << 20;
 /// Diagnostics: how often the message counts are logged, and how many raw NavigationState dumps per session.
 const SUMMARY: Duration = Duration::from_secs(10);
 const MAX_DUMPS: u32 = 100;
+/// While the phone keeps sending, the state goes to the app at least this often even if unchanged: a stopped car's state
+/// does not change, and the app tells a live route from a stalled one by these deliveries.
+const HEARTBEAT: Duration = Duration::from_secs(5);
 
 /// What the HUD shows; the app gets the whole state on every change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,6 +33,11 @@ pub struct NavState {
     /// Roundabout exit number; 0 if none.
     pub exit: i32,
     pub road: String,
+    /// The phone's cue for the maneuver ("Toward DN2 E60 Șoseaua ..."), often the road plus where it leads; empty if none
+    /// (only the newer API sends it).
+    pub cue: String,
+    /// The route is being recalculated (the phone's NavigationStatus REROUTING).
+    pub rerouting: bool,
     /// Distance to the maneuver in meters; -1 if unknown.
     pub meters: i32,
     /// Seconds to the maneuver; -1 if unknown.
@@ -58,7 +66,7 @@ impl NavState {
     /// One log line, without the image bytes and the street name.
     pub fn summary(&self) -> String {
         format!(
-            "active={} maneuver={} exit={} meters={} seconds={} value={:?} unit={} image={}B arrival={}s eta={:?} then={} lanes={:x?} night={} road={}ch",
+            "active={} maneuver={} exit={} meters={} seconds={} value={:?} unit={} image={}B arrival={}s eta={:?} then={} lanes={:x?} night={} rerouting={} road={}ch cue={}ch",
             self.active,
             self.maneuver,
             self.exit,
@@ -72,7 +80,9 @@ impl NavState {
             self.then,
             self.lanes,
             self.night,
-            self.road.chars().count()
+            self.rerouting,
+            self.road.chars().count(),
+            self.cue.chars().count()
         )
     }
 }
@@ -193,6 +203,8 @@ pub struct Nav {
     /// Diagnostics: raw NavigationState dumps so far, and the step they were for (maneuver, road).
     dumps: u32,
     dumped: Option<(i32, String)>,
+    /// When the state last went to the app, for the [`HEARTBEAT`].
+    delivered_at: Option<Instant>,
 }
 
 impl Nav {
@@ -244,7 +256,11 @@ impl Nav {
 
     /// The state to hand to the app, once per change.
     pub fn take_change(&mut self) -> Option<&NavState> {
-        std::mem::take(&mut self.changed).then_some(&self.state)
+        if !std::mem::take(&mut self.changed) {
+            return None;
+        }
+        self.delivered_at = Some(Instant::now());
+        Some(&self.state)
     }
 
     /// One phone->car frame on the HUD channel (never relayed). Returns a reply message for the phone.
@@ -298,8 +314,8 @@ impl Nav {
             }
             x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATUS as u16 => {
                 if let Ok(m) = NavigationStatus::parse_from_bytes(body) {
-                    s.active = m.status() == NavigationStatusEnum::ACTIVE
-                        || m.status() == NavigationStatusEnum::REROUTING;
+                    s.rerouting = m.status() == NavigationStatusEnum::REROUTING;
+                    s.active = m.status() == NavigationStatusEnum::ACTIVE || s.rerouting;
                     if !s.active {
                         *s = NavState {
                             night: s.night,
@@ -349,10 +365,9 @@ impl Nav {
                         s.maneuver = step.maneuver.type_().value();
                         s.exit = step.maneuver.roundabout_exit_number();
                         s.road = step.road.name().to_owned();
+                        s.cue = step.cue.alternate_text.first().cloned().unwrap_or_default();
                         if s.road.is_empty() {
-                            if let Some(t) = step.cue.alternate_text.first() {
-                                s.road = t.clone();
-                            }
+                            s.road = s.cue.clone();
                         }
                         s.lanes = step
                             .lanes
@@ -391,7 +406,7 @@ impl Nav {
             }
             x => warn!("nav: unhandled message {x:#06x}, {} bytes", body.len()),
         }
-        if *s != before {
+        if *s != before || self.delivered_at.is_some_and(|t| t.elapsed() >= HEARTBEAT) {
             self.changed = true;
         }
         None
@@ -591,6 +606,8 @@ mod tests {
             (s.exit, s.road.as_str(), s.meters, s.seconds),
             (2, "Bd. Dacia", 40, 16)
         );
+        // No road name: the cue stands in for it, and is kept as is
+        assert_eq!(s.cue, "Bd. Dacia");
         assert_eq!(
             (s.value.as_str(), s.unit),
             ("40", navigation_distance::DistanceUnits::METERS.value())
@@ -602,6 +619,30 @@ mod tests {
         );
         // NORMAL_LEFT=4; STRAIGHT=1 (recommended) + SLIGHT_RIGHT=3
         assert_eq!(s.lanes, [1 << 4, (1 << 1) | (1 << 3) | (1 << 17)]);
+    }
+
+    /// An unchanged state still reaches the app every HEARTBEAT while the phone sends; rerouting is reported.
+    #[test]
+    fn heartbeat_and_rerouting() {
+        let mut nav = Nav::default();
+        let mut st = NavigationStatus::new();
+        st.set_status(NavigationStatusEnum::REROUTING);
+        let (h, p) = frame(&msg(INSTRUMENT_CLUSTER_NAVIGATION_STATUS as u16, &st));
+        nav.phone(h, &p).unwrap();
+        let s = nav.take_change().unwrap();
+        assert!(s.active && s.rerouting);
+        // The same message again: no change, and too soon for a heartbeat
+        nav.phone(h, &p).unwrap();
+        assert!(nav.take_change().is_none());
+        // Later the same message is delivered again
+        nav.delivered_at = Some(Instant::now() - HEARTBEAT);
+        nav.phone(h, &p).unwrap();
+        assert!(nav.take_change().is_some());
+        st.set_status(NavigationStatusEnum::ACTIVE);
+        let (h, p) = frame(&msg(INSTRUMENT_CLUSTER_NAVIGATION_STATUS as u16, &st));
+        nav.phone(h, &p).unwrap();
+        let s = nav.take_change().unwrap();
+        assert!(s.active && !s.rerouting);
     }
 
     #[test]

@@ -143,6 +143,7 @@ impl Codec for Jni {
     fn nav(&mut self, s: &crate::nav::NavState) {
         self.call(jni_str!("nav"), |env, class| {
             let road = env.new_string(&s.road)?;
+            let cue = env.new_string(&s.cue)?;
             let value = env.new_string(&s.value)?;
             let image = env.byte_array_from_slice(&s.image)?;
             let eta = env.new_string(&s.eta)?;
@@ -164,11 +165,13 @@ impl Codec for Jni {
                 s.then_exit.into(),
                 (&lanes).into(),
                 s.night.into(),
+                (&cue).into(),
+                s.rerouting.into(),
             ];
             env.call_static_method(
                 class,
                 jni_str!("nav"),
-                jni_sig!("(ZIILjava/lang/String;IILjava/lang/String;I[BILjava/lang/String;IILjava/lang/String;Z)V"),
+                jni_sig!("(ZIILjava/lang/String;IILjava/lang/String;I[BILjava/lang/String;IILjava/lang/String;ZLjava/lang/String;Z)V"),
                 &args,
             )
             .map(drop)

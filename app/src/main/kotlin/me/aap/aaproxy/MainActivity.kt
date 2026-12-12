@@ -295,6 +295,28 @@ class MainActivity : ComponentActivity() {
                         Toggle(stringResource(R.string.hud_eta_title), stringResource(R.string.hud_eta_desc), prefs::navHudEta) {
                             NavHud.refresh()
                         }
+                        Toggle(stringResource(R.string.hud_mini), stringResource(R.string.hud_mini_desc), prefs::navHudMini) {
+                            NavHud.refresh()
+                        }
+                        Toggle(stringResource(R.string.hud_mini_eta), stringResource(R.string.hud_mini_eta_desc), prefs::navHudMiniEta) {
+                            NavHud.refresh()
+                        }
+                        Toggle(stringResource(R.string.hud_sound), stringResource(R.string.hud_sound_desc), prefs::navHudSound)
+                        var hudSound by remember { mutableStateOf(prefs.navHudSoundName) }
+                        OutlinedTextField(
+                            hudSound,
+                            { v ->
+                                hudSound = v.trim()
+                                prefs.navHudSoundName = hudSound
+                            },
+                            Modifier.fillMaxWidth(),
+                            label = { Text(stringResource(R.string.maps_sound)) },
+                            supportingText = { Text(stringResource(R.string.hud_sound_name_desc)) },
+                            singleLine = true,
+                        )
+                        OutlinedButton({ NavSound.play(applicationContext, hudSound) }) {
+                            Text(stringResource(R.string.maps_sound_play))
+                        }
                         Toggle(stringResource(R.string.hud_bar), stringResource(R.string.hud_bar_desc), prefs::navHudBar) {
                             NavHud.refresh()
                         }

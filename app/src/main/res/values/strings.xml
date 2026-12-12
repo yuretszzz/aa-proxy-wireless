@@ -64,6 +64,14 @@
 	<string name="hud_then">then %1$s</string>
 	<string name="hud_eta_title">Arrival time</string>
 	<string name="hud_eta_desc">Adds the estimated arrival time below the distance, when the navigation app reports it.</string>
+	<string name="hud_mini">Small chip between maneuvers</string>
+	<string name="hud_mini_desc">Far from a maneuver, a small chip with the next turn and its distance stays on screen, so you can see the navigation is alive; near the maneuver the full card grows from it. It dims and shows \"!\" if the navigation app stops sending data. Off: nothing between maneuvers.</string>
+	<string name="hud_mini_eta">Arrival time in the chip</string>
+	<string name="hud_mini_eta_desc">Adds the arrival time to the small chip.</string>
+	<string name="hud_sound">Sound when the card appears</string>
+	<string name="hud_sound_desc">Plays a Google Maps sound once per maneuver when its card appears, as a navigation prompt: the car plays it and lowers the music or video for it. Useful with Google Maps\' voice set to alerts only, which has no sound for maneuvers.</string>
+	<string name="hud_sound_name_desc">A sound of the installed Google Maps, e.g. da_traffic_report_ding_dong (Maps plays it for traffic alerts and cameras), da_navigation_chimes_pah_dee, da_navigation_chimes_pah_dum, da_traffic_report_ding_dee.</string>
+	<string name="hud_rerouting">Rerouting…</string>
 	<string name="hud_bar">Status bar layout</string>
 	<string name="hud_bar_desc" formatted="false">One thin line across the whole width instead of a card; the vertical position below places it (0% top, 100% bottom).</string>
 	<string name="hud_x">Horizontal position</string>
