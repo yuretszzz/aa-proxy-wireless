@@ -11,10 +11,14 @@ use crate::protos::NavigationStatusMessageId::*;
 use crate::protos::*;
 use log::{info, warn};
 use protobuf::{Enum, Message};
+use std::time::{Duration, Instant};
 
 /// Square turn image the phone renders for the HUD.
 const MIN_INTERVAL_MS: i32 = 500;
 const MAX_MSG: usize = 1 << 20;
+/// Diagnostics: how often the message counts are logged, and how many raw NavigationState dumps per session.
+const SUMMARY: Duration = Duration::from_secs(10);
+const MAX_DUMPS: u32 = 100;
 
 /// What the HUD shows; the app gets the whole state on every change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -181,6 +185,14 @@ pub struct Nav {
     changed: bool,
     /// Message ids already logged once, to report which nav messages the car actually sends (diagnostic).
     seen: std::collections::HashSet<u16>,
+    diag: bool,
+    /// Diagnostics: messages per id since the last summary, the last message, the last summary.
+    counts: std::collections::BTreeMap<u16, u32>,
+    last: Option<Instant>,
+    summary_at: Option<Instant>,
+    /// Diagnostics: raw NavigationState dumps so far, and the step they were for (maneuver, road).
+    dumps: u32,
+    dumped: Option<(i32, String)>,
 }
 
 impl Nav {
@@ -190,6 +202,35 @@ impl Nav {
 
     pub fn set_channel(&mut self, ch: Option<u8>) {
         self.ch = ch;
+    }
+
+    pub fn set_diag(&mut self, diag: bool) {
+        self.diag = diag;
+    }
+
+    /// Diagnostics, once a second: every [`SUMMARY`] logs how many messages of each kind the phone sent and how long
+    /// ago the last one was, to tell a live route from a stalled one (e.g. while standing still).
+    pub fn tick(&mut self, now: Instant) {
+        if self.ch.is_none() {
+            return;
+        }
+        let at = *self.summary_at.get_or_insert(now);
+        if now.saturating_duration_since(at) < SUMMARY {
+            return;
+        }
+        self.summary_at = Some(now);
+        let counts: Vec<String> = std::mem::take(&mut self.counts)
+            .into_iter()
+            .map(|(id, n)| format!("{}x{n}", short_name(id)))
+            .collect();
+        let ago = self.last.map_or("never".to_owned(), |l| {
+            format!("{:.1}s ago", now.saturating_duration_since(l).as_secs_f32())
+        });
+        info!(
+            "nav: last {}s: [{}], last message {ago}",
+            SUMMARY.as_secs(),
+            counts.join(" ")
+        );
     }
 
     /// The car's night mode, from its sensor batches.
@@ -228,6 +269,8 @@ impl Nav {
 
     fn message(&mut self, msg: &[u8]) -> Option<Vec<u8>> {
         let id = u16::from_be_bytes(*msg.first_chunk()?);
+        *self.counts.entry(id).or_default() += 1;
+        self.last = Some(Instant::now());
         if self.seen.insert(id) {
             info!("nav: car sends message {id} ({})", nav_message_name(id));
         }
@@ -289,6 +332,18 @@ impl Nav {
             }
             x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATE as u16 => {
                 if let Ok(m) = NavigationState::parse_from_bytes(body) {
+                    // Diagnostics: the raw message once per step, to find lanes in fields we may not parse
+                    if self.diag && self.dumps < MAX_DUMPS {
+                        let key = m
+                            .steps
+                            .first()
+                            .map(|st| (st.maneuver.type_().value(), st.road.name().to_owned()));
+                        if key != self.dumped {
+                            self.dumps += 1;
+                            self.dumped = key;
+                            info!("nav: state raw {}", crate::diag::hex(body));
+                        }
+                    }
                     if let Some(step) = m.steps.first() {
                         s.active = true;
                         s.maneuver = step.maneuver.type_().value();
@@ -340,6 +395,18 @@ impl Nav {
             self.changed = true;
         }
         None
+    }
+}
+
+/// Short message names for the diagnostic summary.
+fn short_name(id: u16) -> String {
+    match id {
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATE as u16 => "state".into(),
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_CURRENT_POSITION as u16 => "position".into(),
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATUS as u16 => "status".into(),
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_TURN_EVENT as u16 => "turn".into(),
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_DISTANCE_EVENT as u16 => "distance".into(),
+        x => format!("{x:#06x}"),
     }
 }
 

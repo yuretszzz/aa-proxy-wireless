@@ -1,6 +1,7 @@
 //! One MITM session: version exchange and a TLS handshake per side, then car<->phone relay.
 // Ported from aa-proxy-rs mitm.rs proxy() (Copyright (C) Mariusz Białończyk and aa-proxy-rs contributors), GPL-2.0-only.
 
+use crate::audio::Audio;
 use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
 use crate::nav::{reply_flags, Nav};
 use crate::overlay::{Codec, Overlay};
@@ -8,9 +9,10 @@ use crate::patch::{log_services, Opts, Patcher};
 use crate::protos::key_event::Key;
 use crate::protos::ControlMessageType::{
     MESSAGE_BYEBYE_REQUEST, MESSAGE_BYEBYE_RESPONSE, MESSAGE_ENCAPSULATED_SSL,
+    MESSAGE_SERVICE_DISCOVERY_RESPONSE,
 };
 use crate::protos::InputMessageId::INPUT_MESSAGE_INPUT_REPORT;
-use crate::protos::{ByeByeReason, ByeByeRequest, InputReport, KeyCode};
+use crate::protos::{ByeByeReason, ByeByeRequest, InputReport, KeyCode, ServiceDiscoveryResponse};
 use crate::{diag, tls, Result};
 use log::{debug, info, warn};
 use protobuf::Message;
@@ -185,6 +187,8 @@ struct Rewriter {
     diag: bool,
     /// The car sent a BYEBYE request or response.
     bye: bool,
+    /// The car's ServiceDiscoveryResponse, for the audio diagnostics (only with diag).
+    sdr: Option<ServiceDiscoveryResponse>,
 }
 
 impl Rewriter {
@@ -238,6 +242,11 @@ impl Rewriter {
             car_control(&msg, self.diag)?;
             // Before patching: what the car itself declares (e.g. an instrument cluster navigation channel)
             log_services(&msg);
+            if self.diag
+                && msg.starts_with(&(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16).to_be_bytes())
+            {
+                self.sdr = ServiceDiscoveryResponse::parse_from_bytes(&msg[2..]).ok();
+            }
         }
         self.patcher.car_to_phone(h.ch, &mut msg)?;
         if !ov.car(h.ch, &mut msg) {
@@ -353,6 +362,7 @@ fn pump(
     mut rw: Option<&mut Rewriter>,
     ov: &mut Overlay,
     nav: &mut Nav,
+    au: &mut Audio,
     plain: &mut Vec<u8>,
     diag: bool,
 ) -> Result<bool> {
@@ -455,6 +465,9 @@ fn pump(
                     if rw.is_none() && h.ch == 0 && h.flags & FIRST != 0 {
                         src.bye |= is_bye(plain);
                     }
+                    if rw.is_none() && au.wants(h.ch) {
+                        au.phone(h, plain, Instant::now());
+                    }
                     // Only the car side has a rewriter; the overlay sees both directions.
                     let fwd = match rw {
                         Some(_) => ov.car(h.ch, plain),
@@ -498,10 +511,18 @@ pub async fn run(
         asm: HashMap::new(),
         diag,
         bye: false,
+        sdr: None,
     };
     rw.patcher.set_diag(diag);
+    // Sounds go next to the logs (filesDir/logs), so the diagnostic report carries them
+    let mut au = Audio::new(
+        diag.then(|| certs.parent().map(|d| d.join("logs")))
+            .flatten()
+            .filter(|d| std::fs::create_dir_all(d).is_ok()),
+    );
     let mut ov = Overlay::new(codec);
     let mut nav = Nav::default();
+    nav.set_diag(diag);
     let mut plain = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let end: Result<()> = async {
@@ -518,6 +539,9 @@ pub async fn run(
             };
             if timed {
                 let now = Instant::now();
+                if diag {
+                    nav.tick(now);
+                }
                 let armed = [rd[0] && car.awaited(&phone), rd[1] && phone.awaited(&car)];
                 for (side, armed) in [(&mut car, armed[0]), (&mut phone, armed[1])] {
                     let silent = now - side.rx_at;
@@ -550,15 +574,19 @@ pub async fn run(
                     Some(&mut rw),
                     &mut ov,
                     &mut nav,
+                    &mut au,
                     &mut plain,
                     diag,
                 )
                 .map_err(|e| format!("car: {e}"))?;
+                if let Some(sdr) = rw.sdr.take() {
+                    au.declare(&sdr);
+                }
                 // Known once the car's ServiceDiscoveryResponse has passed, before the phone opens channels.
                 nav.set_channel(rw.patcher.nav());
                 nav.set_night(rw.patcher.night());
                 let p = pump(
-                    &mut phone, &mut car, None, &mut ov, &mut nav, &mut plain, diag,
+                    &mut phone, &mut car, None, &mut ov, &mut nav, &mut au, &mut plain, diag,
                 )
                 .map_err(|e| format!("phone: {e}"))?;
                 if let Some(s) = nav.take_change() {
@@ -1082,6 +1110,7 @@ mod tests {
             asm: HashMap::new(),
             diag: false,
             bye: false,
+            sdr: None,
         };
         let (mut src, mut dst) = (tls::server(&certs())?, tls::client(&certs())?);
         let mut ov = Overlay::new(None);

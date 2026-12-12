@@ -64,7 +64,7 @@ class ProxyService : Service() {
             ctx.startForegroundService(Intent(ctx, ProxyService::class.java))
         }
 
-        /** A test session: the desktop head unit emulator reached through `adb reverse` (see CLAUDE.md). */
+        /** A test session: the desktop head unit emulator reached through `adb reverse` (README, "Testing without a car"). */
         fun startTest(
             ctx: Context,
             target: String,
@@ -319,6 +319,7 @@ class ProxyService : Service() {
         try {
             // Read once here, not on the main thread at the first hint
             if (prefs.navHud) GoogleFonts.get(this, "")
+            NavSound.watch(this, Diag.on)
             active = true
             status("Running")
             handler.removeCallbacks(stopSoon)
@@ -338,6 +339,7 @@ class ProxyService : Service() {
             // A grace elapsing between here and run()'s exit would replace the error status with "Stopped"
             handler.removeCallbacks(stopSoon)
             active = false
+            NavSound.watch(this, false)
             handler.post(NavHud::reset)
             closeAll(boot, wifi)
         }
@@ -358,7 +360,13 @@ class ProxyService : Service() {
                 closeAll()
                 return status("Error: test head unit: ${e.message}")
             }
-        val phone = try { headUnitServer() } catch (e: IOException) { closeAll(); return }
+        val phone =
+            try {
+                headUnitServer()
+            } catch (e: IOException) {
+                closeAll()
+                return
+            }
         val err = relay(phone, car, certs, prefs)
         status(err?.let { "Error: $it" } ?: "Stopped")
     }

@@ -358,6 +358,18 @@ class MainActivity : ComponentActivity() {
                     OutlinedButton({ openAndroidAutoSettings() }) {
                         Text(stringResource(R.string.open_aa))
                     }
+                    var sound by remember { mutableStateOf("da_traffic_report_ding_dong") }
+                    OutlinedTextField(
+                        sound,
+                        { sound = it.trim() },
+                        Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(R.string.maps_sound)) },
+                        supportingText = { Text(stringResource(R.string.maps_sound_desc)) },
+                        singleLine = true,
+                    )
+                    OutlinedButton({ NavSound.play(applicationContext, sound) }) {
+                        Text(stringResource(R.string.maps_sound_play))
+                    }
                     Toggle(stringResource(R.string.proto17), stringResource(R.string.proto17_desc), prefs::proto17)
                     Toggle(stringResource(R.string.leave_to_map), stringResource(R.string.leave_to_map_desc), prefs::leaveToMap)
                     var target by remember { mutableStateOf(prefs.testHeadUnit) }
