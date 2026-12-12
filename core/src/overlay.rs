@@ -190,6 +190,9 @@ pub(crate) struct Overlay {
     /// Whole messages queued to the car and to the phone.
     car: Vec<Vec<u8>>,
     phone: Vec<Vec<u8>>,
+    /// Diagnostics: log the phone's own key frames while passing through, and the last one's time.
+    diag: bool,
+    last_idr: Option<Instant>,
 }
 
 fn projected(f: VideoFocusMode) -> bool {
@@ -256,7 +259,15 @@ impl Overlay {
             bitrate: 8_000_000,
             car: Vec::new(),
             phone: Vec::new(),
+            diag: false,
+            last_idr: None,
         }
+    }
+
+    /// Diagnostics: logs how often the phone sends a key frame by itself (in pass-through, no focus toggles), to see
+    /// whether a switch could wait for one instead of forcing it (which flashes Android Auto's navigation).
+    pub fn set_diag(&mut self, diag: bool) {
+        self.diag = diag;
     }
 
     /// Hands a navigation HUD state change to the app.
@@ -289,6 +300,16 @@ impl Overlay {
                 // Pass gets the phone cfg from CODEC_CONFIG only.
                 Some(DATA) if self.state == State::Pass => {
                     self.bytes += plain.len().max(h.total as usize);
+                    if self.diag && h264::has_idr(plain.get(HDR..).unwrap_or_default()) {
+                        let now = Instant::now();
+                        match self.last_idr.replace(now) {
+                            Some(t) => info!(
+                                "overlay: phone key frame {} ms after the previous one",
+                                now.saturating_duration_since(t).as_millis()
+                            ),
+                            None => info!("overlay: phone key frame"),
+                        }
+                    }
                     false
                 }
                 Some(DATA) => {
@@ -471,12 +492,15 @@ impl Overlay {
     }
 
     fn starting(&mut self, now: Instant) {
+        // Key frames forced for the switch are not the phone's own
+        self.last_idr = None;
         self.state = State::Starting;
         self.until = now + DEADLINE;
         self.retried = false;
     }
 
     fn pass(&mut self) {
+        self.last_idr = None;
         self.state = State::Pass;
         self.window = Instant::now();
         self.bytes = 0;

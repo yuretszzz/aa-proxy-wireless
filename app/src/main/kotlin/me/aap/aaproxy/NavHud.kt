@@ -214,7 +214,7 @@ object NavHud {
         val street = prefs.navHudStreet
         val eta = if (near) (if (prefs.navHudEta) eta(app, s) else "") else (if (prefs.navHudMiniEta) etaTime(app, s) else "")
         val k =
-            "${if (near) "card" else "chip"}|$stale|${s.rerouting}|${s.maneuver}|${s.exit}|${s.angle}|${s.value}|${s.unit}|${s.meters}|" +
+            "${if (near) "card" else "chip"}|$stale|${s.rerouting}|${s.maneuver}|${s.exit}|${s.angle}|${distance(app, s)}|" +
                 "${if (street) s.road + "|" + s.cue else ""}|$eta|${s.then}|${s.thenExit}|${s.lanes.contentToString()}|" +
                 "${s.image.size}|${prefs.navHudBar}|${prefs.navHudGreen}|${s.night}|${prefs.navHudX}|${prefs.navHudY}"
         val b = (if (k == key) picture else null) ?: draw(app, prefs, s, near, stale, street, eta) ?: return hide()
@@ -456,7 +456,10 @@ object NavHud {
     ): String {
         val v =
             s.value.ifEmpty {
-                return if (s.meters >= 1000) {
+                return if (s.meters < 0) {
+                    // Unknown yet
+                    "—"
+                } else if (s.meters >= 1000) {
                     ctx.getString(R.string.hud_km, "%.1f".format(s.meters / 1000.0))
                 } else {
                     ctx.getString(R.string.hud_m, s.meters.toString())

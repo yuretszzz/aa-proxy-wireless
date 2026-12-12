@@ -567,6 +567,7 @@ pub async fn run(
             .filter(|d| std::fs::create_dir_all(d).is_ok()),
     );
     let mut ov = Overlay::new(codec);
+    ov.set_diag(diag);
     let mut nav = Nav::default();
     nav.set_diag(diag);
     let mut plain = Vec::new();
@@ -943,7 +944,10 @@ async fn answer_goodbye(phone: &mut Side, cause: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protos::Service;
+    use crate::protos::ControlMessageType::{
+        MESSAGE_CHANNEL_OPEN_REQUEST, MESSAGE_CHANNEL_OPEN_RESPONSE,
+    };
+    use crate::protos::{ChannelOpenRequest, Service};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream as StdStream};
     use std::path::PathBuf;
@@ -1335,6 +1339,65 @@ mod tests {
             c.send(0, ENCRYPTED | FIRST | LAST, 0, &bye_request());
         };
         session(Opts::default(), phone, car).unwrap();
+    }
+
+    /// The navigation status channel is declared to the phone, answered by the proxy, and nothing of it reaches the car.
+    #[test]
+    fn nav_channel_is_the_proxys() {
+        const CONTROL: u8 = 1 << 2;
+        let phone = |p: &mut Peer| {
+            let (h, sdr) = p.recv();
+            assert_eq!(h.ch, 0);
+            let sdr = ServiceDiscoveryResponse::parse_from_bytes(&sdr[2..]).unwrap();
+            let nav = sdr
+                .services
+                .iter()
+                .find(|s| s.navigation_status_service.is_some())
+                .expect("navigation status service declared");
+            // The first id the car does not use
+            assert_eq!(nav.id(), 2);
+            let mut req = ChannelOpenRequest::new();
+            req.set_priority(0);
+            req.set_service_id(2);
+            let mut m = (MESSAGE_CHANNEL_OPEN_REQUEST as u16).to_be_bytes().to_vec();
+            req.write_to_vec(&mut m).unwrap();
+            p.send(2, ENCRYPTED | CONTROL | FIRST | LAST, 0, &m);
+            let (h, r) = p.recv();
+            assert_eq!(
+                (h.ch, h.flags, id(&r)),
+                (
+                    2,
+                    ENCRYPTED | CONTROL | FIRST | LAST,
+                    MESSAGE_CHANNEL_OPEN_RESPONSE as u16
+                )
+            );
+            // Navigation data for the proxy, then a message for the car
+            p.send(2, ENCRYPTED | FIRST | LAST, 0, b"\x80\x05\x08\x01\x10\x02");
+            p.send(3, ENCRYPTED | FIRST | LAST, 0, b"\x00\x0bpong");
+            // The car leaves: the goodbye, then the end
+            assert_eq!(id(&p.recv().1), BYE_REQUEST);
+            p.send(0, ENCRYPTED | FIRST | LAST, 0, &BYE_RESPONSE.to_be_bytes());
+            expect_eof(p);
+        };
+        let car = |c: &mut Peer| {
+            let mut sdr = ServiceDiscoveryResponse::new();
+            let mut s = Service::new();
+            s.set_id(1);
+            sdr.services.push(s);
+            let mut m = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
+                .to_be_bytes()
+                .to_vec();
+            sdr.write_to_vec(&mut m).unwrap();
+            c.send(0, ENCRYPTED | FIRST | LAST, 0, &m);
+            // Only the ch3 message arrives: nothing of the navigation channel reaches the car
+            let (h, pong) = c.recv();
+            assert_eq!((h.ch, pong.as_slice()), (3, &b"\x00\x0bpong"[..]));
+        };
+        let opts = Opts {
+            nav_hud: true,
+            ..Opts::default()
+        };
+        session(opts, phone, car).unwrap();
     }
 
     /// A failure on the phone's side (here its TLS) ends the session without a goodbye or a key press to it.

@@ -24,7 +24,7 @@ const MAX_DUMPS: u32 = 100;
 const HEARTBEAT: Duration = Duration::from_secs(5);
 
 /// What the HUD shows; the app gets the whole state on every change.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavState {
     /// Navigation is active (a route is being followed).
     pub active: bool,
@@ -64,11 +64,37 @@ pub struct NavState {
     pub night: bool,
 }
 
+impl Default for NavState {
+    /// Nothing known: no route, the -1 "unknown" values.
+    fn default() -> Self {
+        Self {
+            active: false,
+            maneuver: 0,
+            exit: 0,
+            angle: 0,
+            road: String::new(),
+            cue: String::new(),
+            rerouting: false,
+            meters: -1,
+            seconds: -1,
+            value: String::new(),
+            unit: 0,
+            image: Vec::new(),
+            arrival_seconds: -1,
+            eta: String::new(),
+            then: 0,
+            then_exit: 0,
+            lanes: Vec::new(),
+            night: false,
+        }
+    }
+}
+
 impl NavState {
     /// One log line, without the image bytes and the street name.
     pub fn summary(&self) -> String {
         format!(
-            "active={} maneuver={} exit={} angle={} meters={} seconds={} value={:?} unit={} image={}B arrival={}s eta={:?} then={} lanes={:x?} night={} rerouting={} road={}ch cue={}ch",
+            "active={} maneuver={} exit={} angle={} meters={} seconds={} value={:?} unit={} image={}B arrival={}s eta={:?} then={} then_exit={} lanes={:x?} night={} rerouting={} road={}ch cue={}ch",
             self.active,
             self.maneuver,
             self.exit,
@@ -81,6 +107,7 @@ impl NavState {
             self.arrival_seconds,
             self.eta,
             self.then,
+            self.then_exit,
             self.lanes,
             self.night,
             self.rerouting,
@@ -100,8 +127,13 @@ pub fn declare(sdr: &mut ServiceDiscoveryResponse) -> Option<u8> {
         info!("nav: the car has its own navigation status service; HUD off");
         return None;
     }
+    // After the car's highest id, in case it uses ids it did not declare (by fixed slots); else the first free one
     let used: Vec<i32> = sdr.services.iter().map(|s| s.id()).collect();
-    let ch = (1..=u8::MAX).find(|c| !used.contains(&i32::from(*c)))?;
+    let after = used.iter().copied().max().map_or(1, |m| m + 1);
+    let ch = u8::try_from(after)
+        .ok()
+        .or_else(|| (1..=u8::MAX).find(|c| !used.contains(&i32::from(*c))))?;
+
     let mut s = Service::new();
     s.set_id(ch.into());
     let n = s.navigation_status_service.mut_or_insert_default();
@@ -114,23 +146,41 @@ pub fn declare(sdr: &mut ServiceDiscoveryResponse) -> Option<u8> {
     Some(ch)
 }
 
-/// Turn event (deprecated API) -> `NavigationType`.
 /// Names the instrument-cluster nav message ids we care about (diagnostic).
 fn nav_message_name(id: u16) -> &'static str {
-    match u32::from(id) {
-        x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATUS as u32 => "NAVIGATION_STATUS",
-        x if x == INSTRUMENT_CLUSTER_NAVIGATION_TURN_EVENT as u32 => {
+    match id {
+        x if x == MESSAGE_CHANNEL_OPEN_REQUEST as u16 => "CHANNEL_OPEN_REQUEST",
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATUS as u16 => "NAVIGATION_STATUS",
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_TURN_EVENT as u16 => {
             "TURN_EVENT (legacy, no lanes/then)"
         }
-        x if x == INSTRUMENT_CLUSTER_NAVIGATION_DISTANCE_EVENT as u32 => "DISTANCE_EVENT (legacy)",
-        x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATE as u32 => "NAVIGATION_STATE (has lanes/then)",
-        x if x == INSTRUMENT_CLUSTER_NAVIGATION_CURRENT_POSITION as u32 => "CURRENT_POSITION (ETA)",
-        x if x == INSTRUMENT_CLUSTER_START as u32 => "START",
-        x if x == INSTRUMENT_CLUSTER_STOP as u32 => "STOP",
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_DISTANCE_EVENT as u16 => "DISTANCE_EVENT (legacy)",
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATE as u16 => "NAVIGATION_STATE (has lanes/then)",
+        x if x == INSTRUMENT_CLUSTER_NAVIGATION_CURRENT_POSITION as u16 => "CURRENT_POSITION (ETA)",
+        x if x == INSTRUMENT_CLUSTER_START as u16 => "START",
+        x if x == INSTRUMENT_CLUSTER_STOP as u16 => "STOP",
         _ => "other",
     }
 }
 
+/// `M` from a message body; a failure is logged once per message id.
+fn parse<M: Message>(
+    id: u16,
+    body: &[u8],
+    failed: &mut std::collections::HashSet<u16>,
+) -> Option<M> {
+    match M::parse_from_bytes(body) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            if failed.insert(id) {
+                warn!("nav: message {id:#06x} not parsed: {e}");
+            }
+            None
+        }
+    }
+}
+
+/// Turn event (deprecated API) -> `NavigationType`.
 fn legacy_maneuver(e: &NavigationNextTurnEvent) -> i32 {
     use navigation_maneuver::NavigationType as T;
     use navigation_next_turn_event::NextTurnEnum as E;
@@ -198,6 +248,8 @@ pub struct Nav {
     changed: bool,
     /// Message ids already logged once, to report which nav messages the car actually sends (diagnostic).
     seen: std::collections::HashSet<u16>,
+    /// Message ids that failed to parse, logged once.
+    failed: std::collections::HashSet<u16>,
     diag: bool,
     /// Diagnostics: messages per id since the last summary, the last message, the last summary.
     counts: std::collections::BTreeMap<u16, u32>,
@@ -253,7 +305,8 @@ impl Nav {
         let n = night.unwrap_or(false);
         if self.state.night != n {
             self.state.night = n;
-            self.changed = true;
+            // Handed on only during a route
+            self.changed |= self.state.active;
         }
     }
 
@@ -277,7 +330,10 @@ impl Nav {
         };
         msg.extend_from_slice(plain);
         if msg.len() > MAX_MSG {
-            return Err(format!("nav: message exceeds {MAX_MSG} bytes").into());
+            // Not worth the session: dropped, up to the next message
+            warn!("nav: a message over {MAX_MSG} bytes dropped");
+            self.asm = None;
+            return Ok(None);
         }
         if h.flags & LAST == 0 {
             return Ok(None);
@@ -290,8 +346,9 @@ impl Nav {
         let id = u16::from_be_bytes(*msg.first_chunk()?);
         *self.counts.entry(id).or_default() += 1;
         self.last = Some(Instant::now());
-        if self.seen.insert(id) {
-            info!("nav: car sends message {id} ({})", nav_message_name(id));
+        let first = self.seen.insert(id);
+        if first {
+            info!("nav: phone sends message {id} ({})", nav_message_name(id));
         }
         let body = &msg[2..];
         let s = &mut self.state;
@@ -316,7 +373,7 @@ impl Nav {
                 };
             }
             x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATUS as u16 => {
-                if let Ok(m) = NavigationStatus::parse_from_bytes(body) {
+                if let Some(m) = parse::<NavigationStatus>(id, body, &mut self.failed) {
                     s.rerouting = m.status() == NavigationStatusEnum::REROUTING;
                     s.active = m.status() == NavigationStatusEnum::ACTIVE || s.rerouting;
                     if !s.active {
@@ -328,7 +385,7 @@ impl Nav {
                 }
             }
             x if x == INSTRUMENT_CLUSTER_NAVIGATION_TURN_EVENT as u16 => {
-                if let Ok(m) = NavigationNextTurnEvent::parse_from_bytes(body) {
+                if let Some(m) = parse::<NavigationNextTurnEvent>(id, body, &mut self.failed) {
                     s.active = true;
                     s.maneuver = legacy_maneuver(&m);
                     s.exit = m.turn_number();
@@ -337,7 +394,9 @@ impl Nav {
                 }
             }
             x if x == INSTRUMENT_CLUSTER_NAVIGATION_DISTANCE_EVENT as u16 => {
-                if let Ok(m) = NavigationNextTurnDistanceEvent::parse_from_bytes(body) {
+                if let Some(m) =
+                    parse::<NavigationNextTurnDistanceEvent>(id, body, &mut self.failed)
+                {
                     s.active = true;
                     s.meters = m.distance_meters();
                     s.seconds = m.time_to_turn_seconds();
@@ -350,7 +409,7 @@ impl Nav {
                 }
             }
             x if x == INSTRUMENT_CLUSTER_NAVIGATION_STATE as u16 => {
-                if let Ok(m) = NavigationState::parse_from_bytes(body) {
+                if let Some(m) = parse::<NavigationState>(id, body, &mut self.failed) {
                     // Diagnostics: the raw message once per step, to find lanes in fields we may not parse
                     if self.diag && self.dumps < MAX_DUMPS {
                         let key = m
@@ -390,11 +449,20 @@ impl Nav {
                 }
             }
             x if x == INSTRUMENT_CLUSTER_NAVIGATION_CURRENT_POSITION as u16 => {
-                if let Ok(m) = NavigationCurrentPosition::parse_from_bytes(body) {
+                if let Some(m) = parse::<NavigationCurrentPosition>(id, body, &mut self.failed) {
                     if let Some(d) = m.step_distance.as_ref() {
                         s.active = true;
-                        s.meters = d.distance.meters();
-                        s.seconds = d.time_to_step_seconds().try_into().unwrap_or(-1);
+                        s.meters = if d.distance.has_meters() {
+                            d.distance.meters()
+                        } else {
+                            -1
+                        };
+                        s.seconds = if d.has_time_to_step_seconds() {
+                            d.time_to_step_seconds().try_into().unwrap_or(-1)
+                        } else {
+                            -1
+                        };
+
                         s.value = d.distance.display_value().to_owned();
                         s.unit = d.distance.display_units().value();
                     }
@@ -408,7 +476,8 @@ impl Nav {
                     }
                 }
             }
-            x => warn!("nav: unhandled message {x:#06x}, {} bytes", body.len()),
+            x if first => warn!("nav: unhandled message {x:#06x}, {} bytes", body.len()),
+            _ => {}
         }
         if *s != before || self.delivered_at.is_some_and(|t| t.elapsed() >= HEARTBEAT) {
             self.changed = true;
@@ -438,6 +507,7 @@ pub fn reply_flags(flags: u8) -> u8 {
 mod tests {
     use super::*;
     use crate::frame::ENCRYPTED;
+    const CONTROL: u8 = 1 << 2;
 
     fn frame(msg: &[u8]) -> (Header, Vec<u8>) {
         let h = Header {
@@ -456,15 +526,23 @@ mod tests {
         v
     }
 
+    /// After the car's highest service id (it may use ids it does not declare), else on the first free one.
     #[test]
     fn declared_once_on_a_free_channel() {
+        let mut full = ServiceDiscoveryResponse::new();
+        for id in [1, 255] {
+            let mut s = Service::new();
+            s.set_id(id);
+            full.services.push(s);
+        }
+        assert_eq!(declare(&mut full), Some(2));
         let mut sdr = ServiceDiscoveryResponse::new();
         for id in [1, 2, 4] {
             let mut s = Service::new();
             s.set_id(id);
             sdr.services.push(s);
         }
-        assert_eq!(declare(&mut sdr), Some(3));
+        assert_eq!(declare(&mut sdr), Some(5));
         let n = sdr
             .services
             .last()
@@ -484,16 +562,48 @@ mod tests {
         let mut req = ChannelOpenRequest::new();
         req.set_priority(0);
         req.set_service_id(9);
-        let (h, p) = frame(&msg(MESSAGE_CHANNEL_OPEN_REQUEST as u16, &req));
-        let r = nav.phone(h, &p).unwrap().unwrap();
+        // In two frames, as a control message
+        let m = msg(MESSAGE_CHANNEL_OPEN_REQUEST as u16, &req);
+        let (mut h, _) = frame(&m);
+        h.flags = ENCRYPTED | CONTROL | FIRST;
+        assert!(nav.phone(h, &m[..3]).unwrap().is_none());
+        h.flags = ENCRYPTED | CONTROL | LAST;
+        let r = nav.phone(h, &m[3..]).unwrap().unwrap();
         assert_eq!(
             u16::from_be_bytes([r[0], r[1]]),
             MESSAGE_CHANNEL_OPEN_RESPONSE as u16
         );
         let resp = ChannelOpenResponse::parse_from_bytes(&r[2..]).unwrap();
         assert_eq!(resp.status(), MessageStatus::STATUS_SUCCESS);
-        assert_eq!(reply_flags(h.flags), h.flags);
+        assert_eq!(reply_flags(h.flags), ENCRYPTED | CONTROL | FIRST | LAST);
         assert!(nav.take_change().is_none());
+    }
+
+    /// An oversized message is dropped up to the next one, and unknown or garbled ones are skipped: none ends the session.
+    #[test]
+    fn bad_messages_are_dropped() {
+        let mut nav = Nav::default();
+        let (mut h, _) = frame(&[]);
+        h.flags = ENCRYPTED | FIRST;
+        assert!(nav.phone(h, &vec![0; MAX_MSG]).unwrap().is_none());
+        h.flags = ENCRYPTED;
+        assert!(nav.phone(h, &[0; 16]).unwrap().is_none());
+        h.flags = ENCRYPTED | LAST;
+        assert!(nav.phone(h, &[0; 16]).unwrap().is_none());
+        for m in [&b"\x80\x08"[..], b"\x80\x03\xff\xff", b"\x80"] {
+            let (h, p) = frame(m);
+            assert!(nav.phone(h, &p).unwrap().is_none());
+        }
+        assert!(nav.take_change().is_none());
+        // Then a good one
+        let mut st = NavigationStatus::new();
+        st.set_status(NavigationStatusEnum::ACTIVE);
+        let (h, p) = frame(&msg(INSTRUMENT_CLUSTER_NAVIGATION_STATUS as u16, &st));
+        nav.phone(h, &p).unwrap();
+        let s = nav.take_change().unwrap();
+        assert!(s.active);
+        // Unknown until the phone says
+        assert_eq!((s.meters, s.seconds, s.arrival_seconds), (-1, -1, -1));
     }
 
     /// Roundabout turn side is the traffic side: RIGHT (as sent in right-hand traffic) is counterclockwise.
