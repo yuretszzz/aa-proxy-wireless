@@ -67,6 +67,12 @@ class Prefs(
     var navHudMini by flag(true)
     var navHudMiniEta by flag()
 
+    // Leave the hints to apps that draw them themselves (NavShare): the proxy never draws over the video
+    var navHudNoOverlay by flag()
+
+    // Diagnostics: act as such an app (NavShare.testReceiver)
+    var navAppTest by flag()
+
     // A Google Maps sound (res/raw name) when the card appears for a maneuver
     var navHudSound by flag()
     var navHudSoundName: String

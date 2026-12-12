@@ -69,6 +69,10 @@
 	<string name="hud_mini_desc">Far from a maneuver, a small chip with the next turn and its distance stays on screen, so you can see the navigation is alive; near the maneuver the full card grows from it. It dims and shows \"!\" if the navigation app stops sending data. Off: nothing between maneuvers.</string>
 	<string name="hud_mini_eta">Arrival time in the chip</string>
 	<string name="hud_mini_eta_desc">Adds the arrival time to the small chip.</string>
+	<string name="hud_no_overlay">Only in apps that draw hints themselves</string>
+	<string name="hud_no_overlay_desc">The proxy sends the hints to apps that draw them over their own screen (e.g. Fermata, when it supports it) and never draws over the car\'s video itself: no re-encoding. Off: the proxy draws them over any app, but steps aside while such an app is on the car screen.</string>
+	<string name="nav_app_test">Act as an app that draws hints (test)</string>
+	<string name="nav_app_test_desc">Test: the proxy answers its own navigation broadcasts as an app that draws the hints itself would, so its overlay goes off; the log shows what apps receive.</string>
 	<string name="hud_sound">Sound when the card appears</string>
 	<string name="hud_sound_desc">Plays a Google Maps sound once per maneuver when its card appears, as a navigation prompt: the car plays it and lowers the music or video for it. Useful with Google Maps\' voice set to alerts only, which has no sound for maneuvers.</string>
 	<string name="hud_sound_name_desc">A sound of the installed Google Maps, e.g. da_traffic_report_ding_dong (Maps plays it for traffic alerts and cameras), da_navigation_chimes_pah_dee, da_navigation_chimes_pah_dum, da_traffic_report_ding_dee.</string>

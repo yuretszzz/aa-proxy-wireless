@@ -301,6 +301,11 @@ class MainActivity : ComponentActivity() {
                         Toggle(stringResource(R.string.hud_mini_eta), stringResource(R.string.hud_mini_eta_desc), prefs::navHudMiniEta) {
                             NavHud.refresh()
                         }
+                        Toggle(
+                            stringResource(R.string.hud_no_overlay),
+                            stringResource(R.string.hud_no_overlay_desc),
+                            prefs::navHudNoOverlay,
+                        ) { NavHud.refresh() }
                         Toggle(stringResource(R.string.hud_sound), stringResource(R.string.hud_sound_desc), prefs::navHudSound)
                         var hudSound by remember { mutableStateOf(prefs.navHudSoundName) }
                         OutlinedTextField(
@@ -394,6 +399,7 @@ class MainActivity : ComponentActivity() {
                     }
                     Toggle(stringResource(R.string.proto17), stringResource(R.string.proto17_desc), prefs::proto17)
                     Toggle(stringResource(R.string.leave_to_map), stringResource(R.string.leave_to_map_desc), prefs::leaveToMap)
+                    Toggle(stringResource(R.string.nav_app_test), stringResource(R.string.nav_app_test_desc), prefs::navAppTest)
                     var target by remember { mutableStateOf(prefs.testHeadUnit) }
                     OutlinedTextField(
                         target,

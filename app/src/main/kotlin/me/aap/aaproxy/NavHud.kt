@@ -1,6 +1,7 @@
 package me.aap.aaproxy
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -43,6 +44,9 @@ object NavHud {
     // Re-shows the current image before TIMEOUT_MS runs out while the route is active
     private const val KEEP_ALIVE_MS = 30_000L
     private const val BLANK = "blank"
+
+    // The rendering goes to apps again after this long even if unchanged
+    private const val IMAGE_REPEAT_MS = 10_000L
 
     // No state from the core for this long (it sends one at least every 5 s while the phone does): the data is stale
     private const val STALE_MS = 15_000L
@@ -91,6 +95,12 @@ object NavHud {
     private var turnBytes: ByteArray? = null
     private var shown: Overlay.Image? = null
     private var key: String? = null
+
+    // Main thread: the current rendering (for the overlay and for apps), and the one last sent to apps as PNG, when
+    private var picture: Bitmap? = null
+    private var sentPicture: Bitmap? = null
+    private var sentAt = 0L
+    private var sentActive = false
 
     /** Session thread (JNI upcall through [Overlay.nav]). */
     internal fun update(
@@ -156,6 +166,7 @@ object NavHud {
     fun reset() {
         main.removeCallbacks(tick)
         soundFor = null
+        Overlay.app?.let { if (sentActive) share(it, Prefs(it), null, false, false, null) }
         state = null
         turn = null
         turnBytes = null
@@ -169,12 +180,8 @@ object NavHud {
         val s = state
         if (!prefs.navHud || !prefs.navHudShow || s == null || !s.active) {
             soundFor = null
+            if (sentActive) share(app, prefs, null, false, false, null)
             return hide()
-        }
-        // Only over chosen apps: hide unless the car screen shows one of them. Falls open if the service is off.
-        if (prefs.navHudOnlyApps && WindowProbe.connected) {
-            val car = Overlay.carApp
-            if (car != null && car !in prefs.navHudApps) return hide()
         }
         // Stale: the phone stopped sending (navigation crashed, the session stalls); the chip says so instead of a card
         val stale = SystemClock.elapsedRealtime() - updatedAt > STALE_MS
@@ -183,13 +190,23 @@ object NavHud {
         val near =
             !stale && !s.rerouting && (s.seconds in 1..prefs.navHudSeconds || s.meters in 0..prefs.navHudDistance)
         if (near) chime(app, prefs, s)
+        // Drawn over the car's video by the proxy, unless an app on the car screen draws it itself (Fermata) or the user
+        // leaves it to such apps
+        var own = !prefs.navHudNoOverlay && !NavShare.appDraws()
+        // Only over chosen apps: none unless the car screen shows one of them. Falls open if the service is off.
+        if (own && prefs.navHudOnlyApps && WindowProbe.connected) {
+            val car = Overlay.carApp
+            if (car != null && car !in prefs.navHudApps) own = false
+        }
         if (!near && !prefs.navHudMini) {
-            if (!prefs.navHudKeep) return hide()
+            share(app, prefs, s, false, stale, null)
+            if (!own || !prefs.navHudKeep) return hideOwn()
             // Every switch of the overlay makes Android Auto flash its navigation full screen, so between maneuvers
             // the transcoder keeps running with a blank image until the route ends
             val old = SystemClock.elapsedRealtime() - shownAt >= KEEP_ALIVE_MS
             if (key != BLANK || Overlay.hud !== shown || shown == null || old) {
                 key = BLANK
+                picture = null
                 showHud(blank, 0f, 0f)
             }
             return
@@ -200,8 +217,13 @@ object NavHud {
             "${if (near) "card" else "chip"}|$stale|${s.rerouting}|${s.maneuver}|${s.exit}|${s.angle}|${s.value}|${s.unit}|${s.meters}|" +
                 "${if (street) s.road + "|" + s.cue else ""}|$eta|${s.then}|${s.thenExit}|${s.lanes.contentToString()}|" +
                 "${s.image.size}|${prefs.navHudBar}|${prefs.navHudGreen}|${s.night}|${prefs.navHudX}|${prefs.navHudY}"
+        val b = (if (k == key) picture else null) ?: draw(app, prefs, s, near, stale, street, eta) ?: return hide()
+        key = k
+        picture = b
+        share(app, prefs, s, near, stale, b)
+        if (!own) return hideOwn()
         // Unchanged picture: keep it, but re-show every KEEP_ALIVE_MS so its overlay countdown never expires
-        if (k == key && Overlay.hud === shown && shown != null) {
+        if (shown != null && Overlay.hud === shown && shown?.bitmap === b) {
             if (SystemClock.elapsedRealtime() - shownAt >= KEEP_ALIVE_MS) {
                 shown = shown?.let { Overlay.showHud(it.bitmap, it.x, it.y, TIMEOUT_MS) }
                 shownAt = SystemClock.elapsedRealtime()
@@ -210,6 +232,19 @@ object NavHud {
             }
             return
         }
+        showHud(b, prefs.navHudX / 100f, prefs.navHudY / 100f)
+    }
+
+    /** Renders the card (near the maneuver) or the chip in the current colors. */
+    private fun draw(
+        app: Context,
+        prefs: Prefs,
+        s: State,
+        near: Boolean,
+        stale: Boolean,
+        street: Boolean,
+        eta: String,
+    ): Bitmap? {
         val green = prefs.navHudGreen
         // Google Maps' colors, but swapped: Google darkens its card by day for contrast with the bright map; over video
         // a light card at night glares, so here the teal card is for day and the near-black one for night
@@ -238,14 +273,61 @@ object NavHud {
                 SECONDARY_ON_TEAL
             }
         fonts(app)
-        val b =
-            if (near) {
-                render(app, s, street, eta, prefs.navHudBar)
-            } else {
-                renderChip(app, s, stale, eta, street, prefs.navHudBar)
-            } ?: return hide()
-        key = k
-        showHud(b, prefs.navHudX / 100f, prefs.navHudY / 100f)
+        return if (near) {
+            render(app, s, street, eta, prefs.navHudBar)
+        } else {
+            renderChip(app, s, stale, eta, street, prefs.navHudBar)
+        }
+    }
+
+    /**
+     * Sends [NavShare.ACTION_NAV] to apps that draw the hint themselves: [s] (null: the route ended), and [b] as PNG when
+     * it changes or every [IMAGE_REPEAT_MS] (an app that comes in front later gets it too).
+     */
+    private fun share(
+        app: Context,
+        prefs: Prefs,
+        s: State?,
+        near: Boolean,
+        stale: Boolean,
+        b: Bitmap?,
+    ) {
+        val i = Intent(NavShare.ACTION_NAV).putExtra("active", s != null)
+        sentActive = s != null
+        if (s != null) {
+            i
+                .putExtra("near", near)
+                .putExtra("stale", stale)
+                .putExtra("rerouting", s.rerouting)
+                .putExtra("maneuver", s.maneuver)
+                .putExtra("exit", s.exit)
+                .putExtra("angle", s.angle)
+                .putExtra("meters", s.meters)
+                .putExtra("seconds", s.seconds)
+                .putExtra("distance", distance(app, s))
+                .putExtra("road", s.road)
+                .putExtra("cue", s.cue)
+                .putExtra("lanes", s.lanes.filter { it and 0xffff != 0 }.toIntArray())
+                .putExtra("then", s.then)
+                .putExtra("then_exit", s.thenExit)
+                .putExtra("eta", etaTime(app, s))
+                .putExtra("arrival_seconds", s.arrivalSeconds)
+                .putExtra("night", s.night)
+            val now = SystemClock.elapsedRealtime()
+            if (b != null && (b !== sentPicture || now - sentAt >= IMAGE_REPEAT_MS)) {
+                val png = java.io.ByteArrayOutputStream()
+                b.compress(Bitmap.CompressFormat.PNG, 100, png)
+                i
+                    .putExtra(Overlay.EXTRA_IMAGE, png.toByteArray())
+                    .putExtra(Overlay.EXTRA_X, prefs.navHudX / 100f)
+                    .putExtra(Overlay.EXTRA_Y, prefs.navHudY / 100f)
+                sentPicture = b
+                sentAt = now
+            }
+        } else {
+            sentPicture = null
+        }
+        Overlay.broadcast(app, i)
     }
 
     /** Shows [b] on the HUD layer, records the time, and arms the keep-alive re-show (fallback when nav updates pause). */
@@ -261,8 +343,14 @@ object NavHud {
     }
 
     private fun hide() {
-        main.removeCallbacks(keepAlive)
         key = null
+        picture = null
+        hideOwn()
+    }
+
+    /** Takes the proxy's own overlay off (an app draws the hint), keeping the rendering for apps. */
+    private fun hideOwn() {
+        main.removeCallbacks(keepAlive)
         // Only ours: the layer may hold nothing else, but a stale image must not hide a newer one
         if (shown != null && Overlay.hud === shown) Overlay.hideHud()
         shown = null

@@ -129,6 +129,20 @@ class ProxyService : Service() {
             null,
             RECEIVER_EXPORTED,
         )
+        registerReceiver(
+            NavShare.receiver,
+            IntentFilter(NavShare.ACTION_NAV_SHOWN),
+            Overlay.PERMISSION,
+            null,
+            RECEIVER_EXPORTED,
+        )
+        registerReceiver(
+            NavShare.testReceiver,
+            IntentFilter(NavShare.ACTION_NAV),
+            Overlay.PERMISSION,
+            null,
+            RECEIVER_NOT_EXPORTED,
+        )
     }
 
     override fun onStartCommand(
@@ -175,6 +189,8 @@ class ProxyService : Service() {
     override fun onDestroy() {
         handler.removeCallbacks(stopSoon)
         unregisterReceiver(Overlay.receiver)
+        unregisterReceiver(NavShare.receiver)
+        unregisterReceiver(NavShare.testReceiver)
         Overlay.hide()
         Overlay.hideHud()
         Overlay.broadcast(this, Intent(Overlay.ACTION_STOPPED))
