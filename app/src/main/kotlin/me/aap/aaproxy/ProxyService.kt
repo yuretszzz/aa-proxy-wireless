@@ -136,12 +136,14 @@ class ProxyService : Service() {
             null,
             RECEIVER_EXPORTED,
         )
+        // Exported, as an app's would be (protected by the permission): Android 14+ does not deliver implicit broadcasts
+        // to unexported receivers, not even the app's own
         registerReceiver(
             NavShare.testReceiver,
             IntentFilter(NavShare.ACTION_NAV),
             Overlay.PERMISSION,
             null,
-            RECEIVER_NOT_EXPORTED,
+            RECEIVER_EXPORTED,
         )
     }
 
