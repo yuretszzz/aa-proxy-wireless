@@ -18,6 +18,9 @@ pub const FLAG_PROTO_17: i32 = 32;
 /// When the car vanishes, press its Navigation key before the goodbye: Android Auto leaves a full-screen app (Fermata's
 /// companion display) for the map, so its next session does not crash on that display's dead client.
 pub const FLAG_LEAVE_TO_MAP: i32 = 64;
+/// While the car shows its own screen (reverse camera), keep it from the phone: Android Auto then keeps its displays on and
+/// a full-screen app (Fermata) plays on, as behind another Android Auto app ([`crate::overlay`]).
+pub const FLAG_KEEP_SCREEN: i32 = 128;
 /// Test sessions only: bits 8..11 pick an identity preset ([`PRESETS`]) the head unit is presented as, to find which fields
 /// make Android Auto take its developer head unit paths (the reconnect crash).
 pub const IDENTITY_SHIFT: i32 = 8;
@@ -40,6 +43,8 @@ pub struct Opts {
     pub identity: u8,
     /// Declare the Navigation key, to press it when the car vanishes ([`FLAG_LEAVE_TO_MAP`]).
     pub leave_to_map: bool,
+    /// Keep the screen from the phone while the car shows its own ([`FLAG_KEEP_SCREEN`]).
+    pub keep_screen: bool,
 }
 
 impl Opts {
@@ -54,6 +59,7 @@ impl Opts {
             nav_hud: flags & FLAG_NAV_HUD != 0,
             identity: ((flags >> IDENTITY_SHIFT) & 0xf) as u8,
             leave_to_map: flags & FLAG_LEAVE_TO_MAP != 0,
+            keep_screen: flags & FLAG_KEEP_SCREEN != 0,
         }
     }
 }
@@ -813,6 +819,7 @@ mod tests {
             }
         );
         assert!(Opts::from_flags(0, FLAG_PROTO_17).proto_17);
+        assert!(Opts::from_flags(0, FLAG_KEEP_SCREEN).keep_screen);
     }
 
     #[test]

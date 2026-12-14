@@ -53,6 +53,9 @@ class Prefs(
     // crashes Android Auto's next session
     var leaveToMap by flag(true)
 
+    // While the car shows its own screen (reverse camera), keep it from the phone: a full-screen app (Fermata) plays on
+    var keepScreen by flag()
+
     // Navigation hints over the car's video (NavHud): the channel (settings), whether shown now (the notification's
     // Show/Hide hints; set on when the feature is turned on), and how
     var navHud by flag()
@@ -113,6 +116,7 @@ class Prefs(
                 (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0) or
                 (if (proto17) Native.FLAG_PROTO_17 else 0) or
                 (if (leaveToMap) Native.FLAG_LEAVE_TO_MAP else 0) or
+                (if (keepScreen) Native.FLAG_KEEP_SCREEN else 0) or
                 (if (navHud) Native.FLAG_NAV_HUD else 0)
 
     private fun flag(default: Boolean = false) =

@@ -568,6 +568,7 @@ pub async fn run(
     );
     let mut ov = Overlay::new(codec);
     ov.set_diag(diag);
+    ov.set_keep_screen(opts.keep_screen);
     let mut nav = Nav::default();
     nav.set_diag(diag);
     let mut plain = Vec::new();
