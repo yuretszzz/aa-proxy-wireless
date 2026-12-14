@@ -40,8 +40,8 @@ android {
 			libs.versions.android.targetSdk
 				.get()
 				.toInt()
-		versionCode = 49
-		versionName = "1.0.48"
+		versionCode = 50
+		versionName = "1.0.49"
 		ndk { abiFilters += "arm64-v8a" }
 	}
 
