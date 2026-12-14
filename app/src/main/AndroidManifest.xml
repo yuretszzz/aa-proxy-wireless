@@ -43,6 +43,9 @@
 		<package android:name="com.google.android.projection.gearhead" />
 		<!-- NavHud reads Google Sans from the installed Google Maps (GoogleFonts) -->
 		<package android:name="com.google.android.apps.maps" />
+		<!-- The diagnostic report adds the log of Fermata's processes, found by uid -->
+		<package android:name="me.aap.fermata.aa" />
+		<package android:name="me.aap.fermata.companion" />
 		<intent>
 			<action android:name="me.aap.aaproxy.action.STARTED" />
 		</intent>

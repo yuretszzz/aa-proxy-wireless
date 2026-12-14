@@ -89,11 +89,13 @@ object Diag {
                     val zip = report(ctx)
                     // Outside the lock: Android 13+ asks the user before handing over the device log
                     val device = runCatching { deviceLog(ctx) }.getOrElse { "failed: $it" }
+                    val apps = runCatching { appsLog(ctx) }.getOrElse { "failed: $it" }
                     synchronized(this@Diag) {
                         val tmp = File(zip.parentFile!!.apply { mkdirs() }, "${zip.name}.tmp")
                         ZipOutputStream(tmp.outputStream()).use { z ->
                             z.putNextEntry(ZipEntry("info.txt"))
                             z.write(info(ctx).encodeToByteArray())
+                            if (!apps.isNullOrEmpty()) z.write("fermata log: device/fermata.txt\n".encodeToByteArray())
                             if (device == null) {
                                 z.write(
                                     ("device log: not included; to add Android Auto's lines and crashes, once: " +
@@ -103,6 +105,10 @@ object Diag {
                                 z.write("device log: device/android_auto.txt\n".encodeToByteArray())
                                 z.putNextEntry(ZipEntry("device/android_auto.txt"))
                                 z.write(device.encodeToByteArray())
+                            }
+                            if (!apps.isNullOrEmpty()) {
+                                z.putNextEntry(ZipEntry("device/fermata.txt"))
+                                z.write(apps.encodeToByteArray())
                             }
                             logs(ctx).listFiles()?.forEach { f ->
                                 z.putNextEntry(ZipEntry("logs/${f.name}"))
@@ -150,26 +156,49 @@ object Diag {
      */
     private fun deviceLog(ctx: Context): String? {
         if (ctx.checkSelfPermission(Manifest.permission.READ_LOGS) != PackageManager.PERMISSION_GRANTED) return null
+        var crash = false
+        return dump(ctx, "main,system,crash") { l ->
+            // "--------- beginning of crash", "--------- switch to main"
+            if (l.startsWith("--------- ")) {
+                crash = l.endsWith(" crash")
+                true
+            } else {
+                crash || AA_LINE.containsMatchIn(l)
+            }
+        }
+    }
+
+    // Fermata's player and its car screen: what they do when the car takes the screen (reverse camera) and gives it back
+    private val APPS = listOf("me.aap.fermata.aa", "me.aap.fermata.companion")
+
+    /**
+     * With READ_LOGS: every line of the processes of [APPS] that are installed, null if none is. A second logcat
+     * right after [deviceLog]: by uid, since the pids of other apps are hidden from this one.
+     */
+    private fun appsLog(ctx: Context): String? {
+        if (ctx.checkSelfPermission(Manifest.permission.READ_LOGS) != PackageManager.PERMISSION_GRANTED) return null
+        val uids =
+            APPS.mapNotNull { runCatching { ctx.packageManager.getApplicationInfo(it, 0).uid }.getOrNull() }.distinct()
+        if (uids.isEmpty()) return null
+        return dump(ctx, "main,system,crash", "--uid=${uids.joinToString(",")}") { true }
+    }
+
+    /** The device's log [buffers] dumped once (threadtime), with the lines [keep] accepts. */
+    private fun dump(
+        ctx: Context,
+        buffers: String,
+        vararg filter: String,
+        keep: (String) -> Boolean,
+    ): String {
         val raw = File(ctx.cacheDir, "reports/device.log").apply { parentFile!!.mkdirs() }
         try {
             val p =
-                ProcessBuilder("logcat", "-d", "-b", "main,system,crash", "-v", "threadtime")
+                ProcessBuilder("logcat", "-d", "-b", buffers, "-v", "threadtime", *filter)
                     .redirectOutput(raw)
                     .redirectError(DEV_NULL)
                     .start()
             if (!p.waitFor(2, TimeUnit.MINUTES)) p.destroy()
-            var crash = false
-            return buildString {
-                raw.forEachLine { l ->
-                    // "--------- beginning of crash", "--------- switch to main"
-                    if (l.startsWith("--------- ")) {
-                        crash = l.endsWith(" crash")
-                        appendLine(l)
-                    } else if (crash || AA_LINE.containsMatchIn(l)) {
-                        appendLine(l)
-                    }
-                }
-            }
+            return buildString { raw.forEachLine { if (keep(it)) appendLine(it) } }
         } finally {
             raw.delete()
         }
