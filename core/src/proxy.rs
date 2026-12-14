@@ -698,8 +698,15 @@ pub async fn run(
         if what == Farewell::Answer {
             answer_goodbye(&mut phone, &cause).await;
         } else {
-            let ended = match rw.patcher.input() {
-                Some(ch) => leave_to_map(&mut phone, &mut plain, ch, &cause).await,
+            // Experiment (FLAG_LEAVE_BLIND): the car takes the screen instead of pressing Navigation, so the app in front
+            // stays the last one
+            let leave = if opts.leave_blind {
+                ov.video.map(|ch| (ch, Leave::Screen))
+            } else {
+                rw.patcher.input().map(|ch| (ch, Leave::Map))
+            };
+            let ended = match leave {
+                Some((ch, how)) => leave_before_bye(&mut phone, &mut plain, ch, how, &cause).await,
                 None => false,
             };
             // The phone may have said goodbye during the map window
@@ -743,49 +750,72 @@ fn farewell(
     }
 }
 
-/// Presses the car's Navigation key for the phone and gives Android Auto [`MAP_WAIT`] to switch to the map, so the session
-/// does not end on a full-screen app's display (Fermata's companion): ending on one crashes the next session. True if the
-/// phone ended the session itself meanwhile (no goodbye needed).
-async fn leave_to_map(phone: &mut Side, plain: &mut Vec<u8>, ch: u8, cause: &str) -> bool {
-    let mut pressed = false;
-    let press = async {
-        let ts = now_us();
-        for down in [true, false] {
+/// How a vanished car's session leaves the full-screen app before the goodbye.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leave {
+    /// Press Navigation on the input channel: Android Auto switches to the map.
+    Map,
+    /// Tell the phone on the video channel the car took the screen: Android Auto turns its displays off, the app in front
+    /// stays the last one.
+    Screen,
+}
+
+/// Leaves the full-screen app (`how`) and gives Android Auto [`MAP_WAIT`] to close its display, so the session does not end
+/// on Fermata's companion display: ending on one crashes the next session. True if the phone ended the session itself
+/// meanwhile (no goodbye needed).
+async fn leave_before_bye(
+    phone: &mut Side,
+    plain: &mut Vec<u8>,
+    ch: u8,
+    how: Leave,
+    cause: &str,
+) -> bool {
+    let mut sent = false;
+    let send = async {
+        let msgs = match how {
+            Leave::Map => {
+                let ts = now_us();
+                vec![nav_key(true, ts)?, nav_key(false, ts)?]
+            }
+            Leave::Screen => vec![crate::overlay::car_took_screen()],
+        };
+        for m in &msgs {
             put(
                 &mut phone.tls,
                 &mut phone.out,
                 ch,
                 ENCRYPTED | FIRST | LAST,
                 0,
-                &nav_key(down, ts)?,
+                m,
             )?;
         }
         phone.drain().await?;
-        pressed = true;
+        sent = true;
         // Keep reading meanwhile, so the phone's video does not stall on a full socket
         read_until_bye(phone, plain).await
     };
-    let r = tokio::time::timeout(MAP_WAIT, press).await;
-    let key = if pressed {
-        "pressed Navigation"
-    } else {
-        "Navigation not delivered"
+    let r = tokio::time::timeout(MAP_WAIT, send).await;
+    let what = match (how, sent) {
+        (Leave::Map, true) => "pressed Navigation",
+        (Leave::Map, false) => "Navigation not delivered",
+        (Leave::Screen, true) => "took the screen",
+        (Leave::Screen, false) => "taking the screen not delivered",
     };
     match r {
         Err(_) => {
-            info!("car gone ({cause}): {key} for the phone");
+            info!("car gone ({cause}): {what} for the phone");
             false
         }
         Ok(Ok(Some(_))) => {
-            info!("car gone ({cause}): {key}, the phone said goodbye");
+            info!("car gone ({cause}): {what}, the phone said goodbye");
             true
         }
         Ok(Ok(None)) => {
-            info!("car gone ({cause}): {key}, the phone disconnected");
+            info!("car gone ({cause}): {what}, the phone disconnected");
             true
         }
         Ok(Err(e)) => {
-            info!("car gone ({cause}): pressing Navigation failed: {e}");
+            info!("car gone ({cause}): {what}, failed: {e}");
             false
         }
     }
@@ -1292,6 +1322,73 @@ mod tests {
         };
         session(
             Opts::from_flags(0, crate::patch::FLAG_LEAVE_TO_MAP),
+            phone,
+            car,
+        )
+        .unwrap();
+    }
+
+    /// With FLAG_LEAVE_BLIND a vanished car tells the phone it took the screen (on the video channel, not Navigation on the
+    /// input channel, even with FLAG_LEAVE_TO_MAP), then, after the same window, says goodbye.
+    #[test]
+    fn vanished_car_takes_the_screen() {
+        use crate::protos::MediaMessageId::MEDIA_MESSAGE_VIDEO_FOCUS_NOTIFICATION;
+        use crate::protos::{
+            DisplayType, VideoConfiguration, VideoFocusMode, VideoFocusNotification,
+        };
+        let mut sdr = ServiceDiscoveryResponse::new();
+        let mut input = Service::new();
+        input.set_id(3);
+        input
+            .input_source_service
+            .mut_or_insert_default()
+            .keycodes_supported = vec![KeyCode::KEYCODE_HOME as i32];
+        sdr.services.push(input);
+        let mut video = Service::new();
+        video.set_id(4);
+        let sink = video.media_sink_service.mut_or_insert_default();
+        sink.set_display_type(DisplayType::DISPLAY_TYPE_MAIN);
+        sink.video_configs.push(VideoConfiguration::new());
+        sdr.services.push(video);
+        let mut sdr_msg = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
+            .to_be_bytes()
+            .to_vec();
+        sdr.write_to_vec(&mut sdr_msg).unwrap();
+        let phone = |p: &mut Peer| {
+            let _ = p.recv(); // the SDR
+            p.send(3, ENCRYPTED | FIRST | LAST, 0, b"\x00\x0bpong");
+            // The car is gone: it took the screen, on the video channel
+            let (h, m) = p.recv();
+            assert_eq!(
+                (h.ch, h.flags, id(&m)),
+                (
+                    4,
+                    ENCRYPTED | FIRST | LAST,
+                    MEDIA_MESSAGE_VIDEO_FOCUS_NOTIFICATION as u16
+                )
+            );
+            let n = VideoFocusNotification::parse_from_bytes(&m[2..]).unwrap();
+            assert_eq!(
+                (n.focus(), n.unsolicited()),
+                (VideoFocusMode::VIDEO_FOCUS_NATIVE, true)
+            );
+            let taken = Instant::now();
+            // Then the goodbye, after the same window as for the map
+            let (h, m) = p.recv();
+            assert_eq!((h.ch, id(&m)), (0, BYE_REQUEST));
+            assert!(taken.elapsed() >= MAP_WAIT / 2);
+            p.send(0, ENCRYPTED | FIRST | LAST, 0, &BYE_RESPONSE.to_be_bytes());
+            expect_eof(p);
+        };
+        let car = move |c: &mut Peer| {
+            c.send(0, ENCRYPTED | FIRST | LAST, 0, &sdr_msg);
+            assert_eq!(c.recv().1, b"\x00\x0bpong");
+        };
+        session(
+            Opts::from_flags(
+                0,
+                crate::patch::FLAG_LEAVE_TO_MAP | crate::patch::FLAG_LEAVE_BLIND,
+            ),
             phone,
             car,
         )

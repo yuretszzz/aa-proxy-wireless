@@ -11,6 +11,9 @@ object Native {
     const val FLAG_LEAVE_TO_MAP = 64
     const val FLAG_KEEP_SCREEN = 128
 
+    // Experiment: end a vanished car's session by taking the screen instead of pressing Navigation (bits 8..11: identity)
+    const val FLAG_LEAVE_BLIND = 1 shl 12
+
     // Test sessions: identity preset (core PRESETS) in bits 8..11
     const val IDENTITY_SHIFT = 8
     const val OUT_KEY = 1

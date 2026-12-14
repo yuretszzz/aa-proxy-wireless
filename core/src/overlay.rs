@@ -886,6 +886,14 @@ impl Overlay {
     }
 }
 
+/// `[VIDEO_FOCUS_NOTIFICATION id][VideoFocusNotification]` saying the car took the screen (NATIVE, unsolicited).
+pub fn car_took_screen() -> Vec<u8> {
+    let mut n = VideoFocusNotification::new();
+    n.set_focus(VIDEO_FOCUS_NATIVE);
+    n.set_unsolicited(true);
+    encode(FOCUS, &n)
+}
+
 impl Drop for Overlay {
     fn drop(&mut self) {
         self.halt();

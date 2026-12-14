@@ -21,6 +21,10 @@ pub const FLAG_LEAVE_TO_MAP: i32 = 64;
 /// While the car shows its own screen (reverse camera), keep it from the phone: Android Auto then keeps its displays on and
 /// a full-screen app (Fermata) plays on, as behind another Android Auto app ([`crate::overlay`]).
 pub const FLAG_KEEP_SCREEN: i32 = 128;
+/// Experiment: when the car vanishes, tell the phone the car took the screen (as its reverse camera does) instead of
+/// pressing Navigation: Android Auto turns its displays off by itself and keeps the app in front, to restore it next time.
+/// Bit 12: bits 8..11 are the test identity.
+pub const FLAG_LEAVE_BLIND: i32 = 1 << 12;
 /// Test sessions only: bits 8..11 pick an identity preset ([`PRESETS`]) the head unit is presented as, to find which fields
 /// make Android Auto take its developer head unit paths (the reconnect crash).
 pub const IDENTITY_SHIFT: i32 = 8;
@@ -45,6 +49,8 @@ pub struct Opts {
     pub leave_to_map: bool,
     /// Keep the screen from the phone while the car shows its own ([`FLAG_KEEP_SCREEN`]).
     pub keep_screen: bool,
+    /// End a vanished car's session by taking the screen instead of pressing Navigation ([`FLAG_LEAVE_BLIND`]).
+    pub leave_blind: bool,
 }
 
 impl Opts {
@@ -60,6 +66,7 @@ impl Opts {
             identity: ((flags >> IDENTITY_SHIFT) & 0xf) as u8,
             leave_to_map: flags & FLAG_LEAVE_TO_MAP != 0,
             keep_screen: flags & FLAG_KEEP_SCREEN != 0,
+            leave_blind: flags & FLAG_LEAVE_BLIND != 0,
         }
     }
 }
