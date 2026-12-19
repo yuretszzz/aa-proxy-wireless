@@ -25,8 +25,11 @@ use rustls::Connection;
 use std::collections::hash_map::{Entry, HashMap};
 use std::io::ErrorKind::WouldBlock;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 
 /// Soft cap on buffered bytes per direction; reading pauses above it (backpressure).
 const CAP: usize = 1 << 20;
@@ -47,6 +50,41 @@ const BYE_WAIT: Duration = Duration::from_secs(1);
 const MAP_WAIT: Duration = Duration::from_secs(1);
 const BYE_REQUEST: u16 = MESSAGE_BYEBYE_REQUEST as u16;
 const BYE_RESPONSE: u16 = MESSAGE_BYEBYE_RESPONSE as u16;
+
+/// A session's stop request (the user's Stop): the session ends for the phone as for a vanished car — Navigation, then
+/// goodbye — instead of losing both sockets at once, which leaves Android Auto a dead client that crashes its next session.
+#[derive(Default)]
+pub struct Quit {
+    asked: AtomicBool,
+    wake: Notify,
+}
+
+impl Quit {
+    pub fn ask(&self) {
+        self.asked.store(true, Relaxed);
+        self.wake.notify_one();
+    }
+
+    fn asked(&self) -> bool {
+        self.asked.load(Relaxed)
+    }
+}
+
+/// The session [`quit`] stops: the latest one started (sessions never overlap in the app).
+static CURRENT: Mutex<Weak<Quit>> = Mutex::new(Weak::new());
+
+pub(crate) fn register(q: &Arc<Quit>) {
+    *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(q);
+}
+
+/// Asks the running session to end; false if none runs.
+pub fn quit() -> bool {
+    let q = CURRENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .upgrade();
+    q.map(|q| q.ask()).is_some()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
@@ -546,6 +584,7 @@ pub async fn run(
     opts: Opts,
     diag: bool,
     codec: Option<Box<dyn Codec>>,
+    quit: Arc<Quit>,
 ) -> Result<()> {
     if diag {
         diag::log_own_cert(certs);
@@ -575,8 +614,14 @@ pub async fn run(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // The car's own messages failed (protocol, TLS): it is not just gone
     let mut car_failed = false;
+    // The user stopped the proxy
+    let mut stopped = false;
     let end: Result<()> = async {
         loop {
+            if quit.asked() {
+                stopped = true;
+                return Ok(());
+            }
             let rd = [car.can_read(&phone), phone.can_read(&car)];
             // Readiness futures borrow the sockets immutably and are cancel-safe; so is Notified.
             let (timed, poll) = tokio::select! {
@@ -586,6 +631,7 @@ pub async fn run(
                 r = phone.sock.writable(), if phone.pending() > 0 => r.map(|_| (false, false))?,
                 _ = tick.tick() => (true, true),
                 _ = ov.woken() => (false, true),
+                _ = quit.wake.notified() => (false, false),
             };
             if timed {
                 let now = Instant::now();
@@ -682,18 +728,26 @@ pub async fn run(
     }
     .await;
     let ready = car.stage == Stage::Ready && phone.stage == Stage::Ready;
+    // The user's Stop ends the session for the phone as a vanished car does
     let what = farewell(
-        car.closed,
+        car.closed || stopped,
         car_failed,
         rw.bye,
         !phone.closed,
         ready,
         phone.bye,
     );
+    if stopped && what == Farewell::None {
+        info!("stopped");
+    }
     if what != Farewell::None {
-        let cause = match &end {
-            Ok(()) => "car disconnected".to_owned(),
-            Err(e) => e.to_string(),
+        let cause = if stopped {
+            "stopped".to_owned()
+        } else {
+            match &end {
+                Ok(()) => "car gone (car disconnected)".to_owned(),
+                Err(e) => format!("car gone ({e})"),
+            }
         };
         if what == Farewell::Answer {
             answer_goodbye(&mut phone, &cause).await;
@@ -773,19 +827,19 @@ async fn leave_to_map(phone: &mut Side, plain: &mut Vec<u8>, ch: u8, cause: &str
     };
     match r {
         Err(_) => {
-            info!("car gone ({cause}): {key} for the phone");
+            info!("{cause}: {key} for the phone");
             false
         }
         Ok(Ok(Some(_))) => {
-            info!("car gone ({cause}): {key}, the phone said goodbye");
+            info!("{cause}: {key}, the phone said goodbye");
             true
         }
         Ok(Ok(None)) => {
-            info!("car gone ({cause}): {key}, the phone disconnected");
+            info!("{cause}: {key}, the phone disconnected");
             true
         }
         Ok(Err(e)) => {
-            info!("car gone ({cause}): pressing Navigation failed: {e}");
+            info!("{cause}: pressing Navigation failed: {e}");
             false
         }
     }
@@ -887,15 +941,15 @@ async fn until_eof(phone: &mut Side) -> Result<()> {
 async fn say_goodbye(phone: &mut Side, plain: &mut Vec<u8>, cause: &str) {
     match tokio::time::timeout(BYE_WAIT, goodbye_and_wait(phone, plain)).await {
         Ok(Ok(Some(BYE_RESPONSE))) => {
-            info!("car gone ({cause}): said goodbye to the phone, it answered")
+            info!("{cause}: said goodbye to the phone, it answered")
         }
         Ok(Ok(Some(_))) => {
-            info!("car gone ({cause}): said goodbye to the phone, it said goodbye too")
+            info!("{cause}: said goodbye to the phone, it said goodbye too")
         }
-        Ok(Ok(None)) => info!("car gone ({cause}): said goodbye to the phone, it disconnected"),
-        Ok(Err(e)) => info!("car gone ({cause}): goodbye to the phone failed: {e}"),
+        Ok(Ok(None)) => info!("{cause}: said goodbye to the phone, it disconnected"),
+        Ok(Err(e)) => info!("{cause}: goodbye to the phone failed: {e}"),
         Err(_) => info!(
-            "car gone ({cause}): said goodbye to the phone, no answer in {}s",
+            "{cause}: said goodbye to the phone, no answer in {}s",
             BYE_WAIT.as_secs()
         ),
     }
@@ -935,10 +989,10 @@ async fn answer_goodbye(phone: &mut Side, cause: &str) {
         until_eof(phone).await
     };
     match tokio::time::timeout(BYE_WAIT, answer).await {
-        Ok(Ok(())) => info!("car gone ({cause}): answered the phone's goodbye"),
-        Ok(Err(e)) => info!("car gone ({cause}): answering the phone's goodbye failed: {e}"),
+        Ok(Ok(())) => info!("{cause}: answered the phone's goodbye"),
+        Ok(Err(e)) => info!("{cause}: answering the phone's goodbye failed: {e}"),
         // Sent; the phone did not close within the time
-        Err(_) => info!("car gone ({cause}): answered the phone's goodbye"),
+        Err(_) => info!("{cause}: answered the phone's goodbye"),
     }
 }
 
@@ -1128,10 +1182,21 @@ mod tests {
         phone: impl FnOnce(&mut Peer) + Send + 'static,
         car: impl FnOnce(&mut Peer),
     ) -> Result<()> {
+        session_with(opts, Arc::new(Quit::default()), phone, car)
+    }
+
+    /// [`session`] with the stop handle the car's script may use.
+    fn session_with(
+        opts: Opts,
+        quit: Arc<Quit>,
+        phone: impl FnOnce(&mut Peer) + Send + 'static,
+        car: impl FnOnce(&mut Peer),
+    ) -> Result<()> {
         let (car_peer, car_sock) = pair();
         let (phone_peer, phone_sock) = pair();
-        let proxy =
-            thread::spawn(move || crate::run(phone_sock, car_sock, &certs(), opts, false, None));
+        let proxy = thread::spawn(move || {
+            crate::run_with(phone_sock, car_sock, &certs(), opts, false, None, quit)
+        });
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -1209,12 +1274,22 @@ mod tests {
     /// vanished car first presses it, then, after the map window, says goodbye.
     #[test]
     fn vanished_car_leaves_to_map() {
-        leaves_to_map(false);
+        leaves_to_map(false, false);
         // A car with its own Navigation key: the key is pressed, the binding request is the phone's as is
-        leaves_to_map(true);
+        leaves_to_map(true, false);
     }
 
-    fn leaves_to_map(car_has_nav: bool) {
+    /// The user's Stop mid-session, the car still there: the phone gets the same as from a vanished car (Navigation, then
+    /// goodbye), not both sockets lost at once — that crashes Android Auto's next session when a full-screen app was on.
+    #[test]
+    fn stopped_session_leaves_to_map() {
+        leaves_to_map(false, true);
+    }
+
+    /// `stop`: the car stays, the user stops the proxy instead; the phone sees the same.
+    fn leaves_to_map(car_has_nav: bool, stop: bool) {
+        let quit = Arc::new(Quit::default());
+        let q = quit.clone();
         let nav = KeyCode::KEYCODE_NAVIGATION as i32;
         let home = KeyCode::KEYCODE_HOME as i32;
         let mut sdr = ServiceDiscoveryResponse::new();
@@ -1251,7 +1326,7 @@ mod tests {
             );
             p.send(3, ENCRYPTED | FIRST | LAST, 0, &bound);
             p.send(3, ENCRYPTED | FIRST | LAST, 0, b"\x00\x0bpong");
-            // The car is gone: Navigation pressed and released on its input channel ...
+            // The car is gone (or the proxy stopped): Navigation pressed and released on its input channel ...
             let mut ts = Vec::new();
             for down in [true, false] {
                 let (h, m) = p.recv();
@@ -1289,9 +1364,16 @@ mod tests {
             };
             assert_eq!(c.recv().1, binding(asked));
             assert_eq!(c.recv().1, b"\x00\x0bpong");
+            if stop {
+                q.ask();
+                // Kept open: the proxy ends the session on its own, then closes the car
+                let mut buf = [0u8; 4096];
+                while matches!(c.sock.read(&mut buf), Ok(n) if n > 0) {}
+            }
         };
-        session(
+        session_with(
             Opts::from_flags(0, crate::patch::FLAG_LEAVE_TO_MAP),
+            quit,
             phone,
             car,
         )

@@ -198,6 +198,15 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_overlay(
     let _ = catch_unwind(|| overlay::want(on));
 }
 
+/// Asks the running session to end (the user's Stop); false if none runs. Any thread.
+#[no_mangle]
+pub extern "system" fn Java_me_aap_aaproxy_Native_quit(
+    _env: EnvUnowned,
+    _class: JClass,
+) -> jboolean {
+    catch_unwind(crate::quit).unwrap_or(false)
+}
+
 /// One encoder output; copies `[off, off+len)` of the direct `buf`. Called on a codec thread.
 #[no_mangle]
 pub extern "system" fn Java_me_aap_aaproxy_Native_overlayOutput(

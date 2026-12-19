@@ -33,6 +33,11 @@ object Native {
         diag: Int,
     ): String?
 
+    /** Asks the running session to end as on car power-off (Navigation, then goodbye to Android Auto); run() then returns.
+     *  False if no session runs. Any thread. */
+    @JvmStatic
+    external fun quit(): Boolean
+
     /** Starts (true) or stops (false) on-demand transcoding in the current and future sessions. */
     @JvmStatic
     external fun overlay(on: Boolean)

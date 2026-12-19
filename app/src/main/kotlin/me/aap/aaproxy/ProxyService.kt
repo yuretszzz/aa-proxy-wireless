@@ -79,8 +79,28 @@ class ProxyService : Service() {
             ctx.startForegroundService(Intent(ctx, ProxyService::class.java).setAction(ACTION_ABSENT))
         }
 
+        // Stop during a live session: how long it has to end for the phone (Navigation, map window, goodbye) before it is cut
+        private const val QUIT_MS = 3_000L
+        private val main = Handler(Looper.getMainLooper())
+        private val quitToken = Any()
+
+        // A Stop is ending the live session; the session loop must not start another
+        @Volatile private var quitting = false
+
+        // Losing both sockets at once leaves Android Auto a dead client that crashes its next session when a full-screen
+        // app (Fermata) was on: a live session first ends for the phone as on car power-off, then the service stops itself.
         fun stop(ctx: Context) {
-            ctx.stopService(Intent(ctx, ProxyService::class.java))
+            val app = ctx.applicationContext
+            val stop = { app.stopService(Intent(app, ProxyService::class.java)) }
+            if (quitting) return
+            if (_running.value && Native.quit()) {
+                quitting = true
+                Log.i(TAG, "Status: Stopping")
+                _status.value = "Stopping"
+                main.postAtTime({ stop() }, quitToken, SystemClock.uptimeMillis() + QUIT_MS)
+            } else {
+                stop()
+            }
         }
     }
 
@@ -189,6 +209,8 @@ class ProxyService : Service() {
     }
 
     override fun onDestroy() {
+        main.removeCallbacksAndMessages(quitToken)
+        quitting = false
         handler.removeCallbacks(stopSoon)
         unregisterReceiver(Overlay.receiver)
         unregisterReceiver(NavShare.receiver)
@@ -315,7 +337,7 @@ class ProxyService : Service() {
                 // linkUp is already 0 when the session ends. Gearhead needs ~0.75 s to tear down: connecting to port 5277
                 // earlier consumes the server's single session. No wait if already absent: stopSoon could fire in it and
                 // replace the error status with "Stopped".
-                if (stale || linkUp == 0L || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L) return
+                if (quitting || stale || linkUp == 0L || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L || quitting) return
                 // After the wait: WifiStartRequest may arrive shortly after the reset
                 boot = boot?.takeIf { it.restartRequested }
                 if (boot == null) wifi = null
