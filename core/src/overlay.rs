@@ -47,6 +47,8 @@ const STALL: Duration = Duration::from_secs(1);
 /// Minimal input pts step; outputs between steps are redraws.
 const STEP: i64 = 1000;
 const RATES: (i32, i32) = (2_000_000, 40_000_000);
+/// Diagnostics: the video stats period.
+const STATS: Duration = Duration::from_secs(10);
 
 static WANT: AtomicBool = AtomicBool::new(false);
 static GEN: AtomicI32 = AtomicI32::new(1);
@@ -207,6 +209,91 @@ pub(crate) struct Overlay {
     /// The phone IDR that ends blindness is collected, to put the phone's SPS+PPS in front if it has none: the car's
     /// decoder may still hold the transcoder's, or have been reset by its own screen.
     resume: bool,
+    /// Diagnostics: video flow per STATS period.
+    stats: Stats,
+}
+
+/// Diagnostics: what the phone sends and how fast the car acks it, logged every STATS. The ack delay is measured only for
+/// messages passed through as they are (the car acks them one for one); a transcoding or the car's own screen clears it.
+struct Stats {
+    since: Instant,
+    /// Phone DATA messages and their bytes, in any mode.
+    frames: u32,
+    bytes: u64,
+    /// Acks of the car on the video channel.
+    acked: u32,
+    /// When each passed-through message not yet acked went to the car.
+    sent: VecDeque<Instant>,
+    /// Ack delays: count, sum and maximum, in ms.
+    delays: (u32, u64, u64),
+    /// Most messages awaiting the car's ack at once.
+    peak: usize,
+}
+
+impl Stats {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            frames: 0,
+            bytes: 0,
+            acked: 0,
+            sent: VecDeque::new(),
+            delays: (0, 0, 0),
+            peak: 0,
+        }
+    }
+
+    fn sent(&mut self, now: Instant) {
+        self.sent.push_back(now);
+        self.peak = self.peak.max(self.sent.len());
+    }
+
+    fn acked(&mut self, n: u32, now: Instant) {
+        self.acked += n;
+        for _ in 0..n {
+            let Some(t) = self.sent.pop_front() else {
+                break;
+            };
+            let ms = now.saturating_duration_since(t).as_millis() as u64;
+            self.delays.0 += 1;
+            self.delays.1 += ms;
+            self.delays.2 = self.delays.2.max(ms);
+        }
+    }
+
+    /// The line for the period ending now, if it is over and anything moved; starts the next one.
+    fn take(&mut self, now: Instant, mode: &str) -> Option<String> {
+        let e = now.saturating_duration_since(self.since);
+        if e < STATS {
+            return None;
+        }
+        let s = e.as_secs_f64();
+        let line = (self.frames > 0 || self.acked > 0).then(|| {
+            let (n, sum, max) = self.delays;
+            let delay = if n > 0 {
+                format!("ack delay avg {} ms max {max} ms", sum / n as u64)
+            } else {
+                "ack delay -".to_string()
+            };
+            format!(
+                "overlay: video last {:.0}s ({mode}): phone {:.1} fps {} KB/s, car acked {:.1}/s, {delay}, \
+                 awaiting ack {} (peak {})",
+                s,
+                self.frames as f64 / s,
+                (self.bytes as f64 / s / 1024.0).round(),
+                self.acked as f64 / s,
+                self.sent.len(),
+                self.peak,
+            )
+        });
+        self.since = now;
+        self.frames = 0;
+        self.bytes = 0;
+        self.acked = 0;
+        self.delays = (0, 0, 0);
+        self.peak = self.sent.len();
+        line
+    }
 }
 
 fn projected(f: VideoFocusMode) -> bool {
@@ -281,6 +368,7 @@ impl Overlay {
             back: None,
             skip: false,
             resume: false,
+            stats: Stats::new(now),
         }
     }
 
@@ -321,6 +409,10 @@ impl Overlay {
         }
         if h.flags & FIRST != 0 {
             let id = plain.first_chunk().map(|b| u16::from_be_bytes(*b));
+            if self.diag && id == Some(DATA) {
+                self.stats.frames += 1;
+                self.stats.bytes += plain.len().max(h.total as usize) as u64;
+            }
             if self.blind && matches!(id, Some(DATA | CFG)) {
                 let key = id == Some(CFG) || h264::has_idr(plain.get(HDR..).unwrap_or_default());
                 if self.back.is_some() && key {
@@ -345,6 +437,9 @@ impl Overlay {
                 // Pass gets the phone cfg from CODEC_CONFIG only.
                 Some(DATA) if self.state == State::Pass && !self.resume => {
                     self.bytes += plain.len().max(h.total as usize);
+                    if self.diag {
+                        self.stats.sent(Instant::now());
+                    }
                     if self.diag && h264::has_idr(plain.get(HDR..).unwrap_or_default()) {
                         let now = Instant::now();
                         match self.last_idr.replace(now) {
@@ -395,6 +490,11 @@ impl Overlay {
         let Some(id) = msg.first_chunk().map(|b| u16::from_be_bytes(*b)) else {
             return true;
         };
+        if self.diag && id == ACK && self.video == Some(ch) {
+            if let Ok(a) = Ack::parse_from_bytes(&msg[2..]) {
+                self.stats.acked(a.ack.unwrap_or(1), Instant::now());
+            }
+        }
         match id {
             SDR if ch == 0 => {
                 let Ok(sdr) = ServiceDiscoveryResponse::parse_from_bytes(&msg[2..]) else {
@@ -466,6 +566,16 @@ impl Overlay {
 
     /// Processes outputs, want changes and deadlines.
     pub fn poll(&mut self, now: Instant) {
+        if self.diag {
+            let mode = match self.state {
+                _ if self.blind => "car's own screen",
+                State::Pass => "passing through",
+                _ => "transcoding",
+            };
+            if let Some(line) = self.stats.take(now, mode) {
+                info!("{line}");
+            }
+        }
         let outs = take(&mut *lock(&self.inbox.q));
         outs.into_iter().for_each(|o| self.output(o, now));
         if let Some(&(pts, _)) = self.fifo.front() {
@@ -587,12 +697,14 @@ impl Overlay {
         self.blind = true;
         self.back = None;
         self.resume = false;
+        self.stats.sent.clear();
         self.inbox.wake.notify_one();
     }
 
     fn starting(&mut self, now: Instant) {
         // Key frames forced for the switch are not the phone's own
         self.last_idr = None;
+        self.stats.sent.clear();
         self.state = State::Starting;
         self.until = now + DEADLINE;
         self.retried = false;
@@ -600,6 +712,7 @@ impl Overlay {
 
     fn pass(&mut self) {
         self.last_idr = None;
+        self.stats.sent.clear();
         self.state = State::Pass;
         self.window = Instant::now();
         self.bytes = 0;
@@ -646,7 +759,12 @@ impl Overlay {
         if msg.starts_with(&CFG.to_be_bytes()) {
             self.cache(&msg[2..]);
             match self.state {
-                State::Pass => self.car.push(msg),
+                State::Pass => {
+                    if self.diag {
+                        self.stats.sent(Instant::now());
+                    }
+                    self.car.push(msg)
+                }
                 State::Active => {
                     self.pre = msg[2..].to_vec();
                     self.acks += 1;
@@ -660,6 +778,9 @@ impl Overlay {
             return;
         }
         if take(&mut self.resume) && msg.len() >= HDR {
+            if self.diag {
+                self.stats.sent(Instant::now());
+            }
             let au = &msg[HDR..];
             self.car.push(if has_sps(au) || self.cfg.is_empty() {
                 msg
@@ -884,14 +1005,6 @@ impl Overlay {
             self.phone.push(encode(FOCUS, &n));
         }
     }
-}
-
-/// `[VIDEO_FOCUS_NOTIFICATION id][VideoFocusNotification]` saying the car took the screen (NATIVE, unsolicited).
-pub fn car_took_screen() -> Vec<u8> {
-    let mut n = VideoFocusNotification::new();
-    n.set_focus(VIDEO_FOCUS_NATIVE);
-    n.set_unsolicited(true);
-    encode(FOCUS, &n)
 }
 
 impl Drop for Overlay {
@@ -1188,6 +1301,32 @@ mod tests {
                 .filter(|m| **m == focus(VIDEO_FOCUS_NATIVE))
                 .count()
         }
+    }
+
+    #[test]
+    fn video_stats_count_frames_and_acks() {
+        let mut t = T::new(false);
+        t.ov.set_diag(true);
+        t.send(&cfg(&params()));
+        for i in 0..4 {
+            t.send(&data(i, &p(1)));
+        }
+        // CODEC_CONFIG is not a frame, but awaits its ack like one.
+        assert_eq!((t.ov.stats.frames, t.ov.stats.sent.len()), (4, 5));
+        t.settle(0);
+        assert!(t.ov.stats.sent.is_empty());
+        t.send(&data(5, &p(1)));
+        assert!(t.ov.stats.take(t.now, "x").is_none());
+        let line = t.ov.stats.take(t.now + STATS, "passing through").unwrap();
+        assert!(line.contains("(passing through): phone 0.5 fps"), "{line}");
+        assert!(line.contains("car acked 0.5/s"), "{line}");
+        assert!(line.contains("awaiting ack 1 (peak 5)"), "{line}");
+        // Nothing moved: no line.
+        assert!(t.ov.stats.take(t.now + STATS * 2, "x").is_none());
+        // The car's own screen: dropped frames are not awaited.
+        t.ov.set_keep_screen(true);
+        assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+        assert!(t.ov.stats.sent.is_empty());
     }
 
     #[test]

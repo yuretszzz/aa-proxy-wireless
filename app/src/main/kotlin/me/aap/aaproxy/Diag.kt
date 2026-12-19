@@ -64,6 +64,10 @@ object Diag {
                     "8",
                     "-f",
                     log.path,
+                    // The platform video codec logs this for every frame while transcoding (~30 lines/s): it pushed
+                    // everything else out of the 8 MB
+                    "PipelineWatcher:S",
+                    "*:V",
                 ).redirectOutput(DEV_NULL).redirectError(DEV_NULL).start()
         }
     }

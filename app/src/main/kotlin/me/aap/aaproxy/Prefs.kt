@@ -56,10 +56,6 @@ class Prefs(
     // While the car shows its own screen (reverse camera), keep it from the phone: a full-screen app (Fermata) plays on
     var keepScreen by flag()
 
-    // Experiment: when the car vanishes, take the screen instead of pressing Navigation, so Android Auto keeps the app in
-    // front as the last one (does its next session restore it, and without the crash?)
-    var leaveBlind by flag()
-
     // Navigation hints over the car's video (NavHud): the channel (settings), whether shown now (the notification's
     // Show/Hide hints; set on when the feature is turned on), and how
     var navHud by flag()
@@ -121,7 +117,6 @@ class Prefs(
                 (if (proto17) Native.FLAG_PROTO_17 else 0) or
                 (if (leaveToMap) Native.FLAG_LEAVE_TO_MAP else 0) or
                 (if (keepScreen) Native.FLAG_KEEP_SCREEN else 0) or
-                (if (leaveBlind) Native.FLAG_LEAVE_BLIND else 0) or
                 (if (navHud) Native.FLAG_NAV_HUD else 0)
 
     private fun flag(default: Boolean = false) =
