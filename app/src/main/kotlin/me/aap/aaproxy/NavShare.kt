@@ -34,86 +34,83 @@ import android.util.Log
  * keep coming (the last one within [SHOWN_MS]), the proxy draws nothing over the video.
  */
 object NavShare {
-    const val ACTION_NAV = "me.aap.aaproxy.action.NAV"
-    const val ACTION_NAV_SHOWN = "me.aap.aaproxy.action.NAV_SHOWN"
-    const val EXTRA_PACKAGE = "package"
+	const val ACTION_NAV = "me.aap.aaproxy.action.NAV"
+	const val ACTION_NAV_SHOWN = "me.aap.aaproxy.action.NAV_SHOWN"
+	const val EXTRA_PACKAGE = "package"
 
-    // An app's NAV_SHOWN holds this long: it answers each NAV, sent at least every 5 s while a route is active
-    private const val SHOWN_MS = 6_000L
+	// An app's NAV_SHOWN holds this long: it answers each NAV, sent at least every 5 s while a route is active
+	private const val SHOWN_MS = 6_000L
 
-    private val main = Handler(Looper.getMainLooper())
+	private val main = Handler(Looper.getMainLooper())
 
-    // Main thread: the last NAV_SHOWN and its sender
-    private var shownAt = 0L
-    private var shownBy: String? = null
-    private val expire = Runnable { if (!appDraws()) gone() }
+	// Main thread: the last NAV_SHOWN and its sender
+	private var shownAt = 0L
+	private var shownBy: String? = null
+	private val expire = Runnable { if (!appDraws()) gone() }
 
-    /** Main thread: an app on the car screen draws the hint itself. */
-    fun appDraws(): Boolean = shownBy != null && SystemClock.elapsedRealtime() - shownAt < SHOWN_MS
+	/** Main thread: an app on the car screen draws the hint itself. */
+	fun appDraws(): Boolean = shownBy != null && SystemClock.elapsedRealtime() - shownAt < SHOWN_MS
 
-    private fun gone() {
-        Log.i(TAG, "nav: $shownBy no longer draws the hints")
-        shownBy = null
-        NavHud.refresh()
-    }
+	private fun gone() {
+		Log.i(TAG, "nav: $shownBy no longer draws the hints")
+		shownBy = null
+		NavHud.refresh()
+	}
 
-    /** Registered by the service with [Overlay.PERMISSION]. */
-    val receiver =
-        object : BroadcastReceiver() {
-            override fun onReceive(
-                ctx: Context,
-                intent: Intent,
-            ) {
-                if (intent.action != ACTION_NAV_SHOWN) return
-                val by = intent.getStringExtra(EXTRA_PACKAGE) ?: "an app"
-                main.post {
-                    val was = appDraws()
-                    shownAt = SystemClock.elapsedRealtime()
-                    shownBy = by
-                    main.removeCallbacks(expire)
-                    main.postDelayed(expire, SHOWN_MS + 100)
-                    if (!was) {
-                        Log.i(TAG, "nav: $by draws the hints, the proxy's overlay is off")
-                        NavHud.refresh()
-                    }
-                }
-            }
-        }
+	/** Registered by the service with [Overlay.PERMISSION]. */
+	val receiver =
+		object : BroadcastReceiver() {
+			override fun onReceive(ctx: Context, intent: Intent) {
+				if (intent.action != ACTION_NAV_SHOWN) return
+				val by = intent.getStringExtra(EXTRA_PACKAGE) ?: "an app"
+				main.post {
+					val was = appDraws()
+					shownAt = SystemClock.elapsedRealtime()
+					shownBy = by
+					main.removeCallbacks(expire)
+					main.postDelayed(expire, SHOWN_MS + 100)
+					if (!was) {
+						Log.i(TAG, "nav: $by draws the hints, the proxy's overlay is off")
+						NavHud.refresh()
+					}
+				}
+			}
+		}
 
-    // Diagnostics: the last state logged by the test receiver
-    private var testLogged: String? = null
+	// Diagnostics: the last state logged by the test receiver
+	private var testLogged: String? = null
 
-    /**
-     * Diagnostics ([Prefs.navAppTest]): acts as an app that draws the hints itself. Logs what [ACTION_NAV] brings and
-     * answers it, so the proxy's overlay goes off; checks both directions without Fermata.
-     */
-    val testReceiver =
-        object : BroadcastReceiver() {
-            override fun onReceive(
-                ctx: Context,
-                intent: Intent,
-            ) {
-                if (intent.action != ACTION_NAV || !Prefs(ctx).navAppTest) return
-                val active = intent.getBooleanExtra("active", false)
-                val image = intent.getByteArrayExtra(Overlay.EXTRA_IMAGE)
-                val s =
-                    if (active) {
-                        "near=${intent.getBooleanExtra("near", false)} maneuver=${intent.getIntExtra("maneuver", 0)} " +
-                            "distance=${intent.getStringExtra("distance")} stale=${intent.getBooleanExtra("stale", false)} " +
-                            "lanes=${intent.getIntArrayExtra("lanes")?.size ?: 0}"
-                    } else {
-                        "inactive"
-                    }
-                if (s != testLogged || image != null) {
-                    testLogged = s
-                    Log.i(TAG, "nav app (test): $s${image?.let { " image=${it.size}B" } ?: ""}")
-                }
-                if (active) {
-                    ctx.sendBroadcast(
-                        Intent(ACTION_NAV_SHOWN).setPackage(ctx.packageName).putExtra(EXTRA_PACKAGE, "test"),
-                        Overlay.PERMISSION,
-                    )
-                }
-            }
-        }
+	/**
+	 * Diagnostics ([Prefs.navAppTest]): acts as an app that draws the hints itself. Logs what [ACTION_NAV] brings and
+	 * answers it, so the proxy's overlay goes off; checks both directions without Fermata.
+	 */
+	val testReceiver =
+		object : BroadcastReceiver() {
+			override fun onReceive(ctx: Context, intent: Intent) {
+				if (intent.action != ACTION_NAV || !Prefs(ctx).navAppTest) return
+				val active = intent.getBooleanExtra("active", false)
+				val image = intent.getByteArrayExtra(Overlay.EXTRA_IMAGE)
+				val s =
+					if (active) {
+						"near=${intent.getBooleanExtra("near", false)} maneuver=${intent.getIntExtra("maneuver", 0)} " +
+							"distance=${intent.getStringExtra("distance")} stale=${intent.getBooleanExtra(
+								"stale",
+								false
+							)} " +
+							"lanes=${intent.getIntArrayExtra("lanes")?.size ?: 0}"
+					} else {
+						"inactive"
+					}
+				if (s != testLogged || image != null) {
+					testLogged = s
+					Log.i(TAG, "nav app (test): $s${image?.let { " image=${it.size}B" } ?: ""}")
+				}
+				if (active) {
+					ctx.sendBroadcast(
+						Intent(ACTION_NAV_SHOWN).setPackage(ctx.packageName).putExtra(EXTRA_PACKAGE, "test"),
+						Overlay.PERMISSION
+					)
+				}
+			}
+		}
 }

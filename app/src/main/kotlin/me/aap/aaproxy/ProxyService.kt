@@ -24,8 +24,6 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.RequiresPermission
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import java.io.Closeable
 import java.io.IOException
 import java.net.ConnectException
@@ -34,436 +32,513 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 class ProxyService : Service() {
-    companion object {
-        private const val ATTEMPTS = 3
+	companion object {
+		private const val ATTEMPTS = 3
 
-        // A cold-start HU link flaps; defer stopping so a quick reconnect keeps the session's retry alive.
-        private const val ABSENT_GRACE_MS = 8_000L
+		// A cold-start HU link flaps; defer stopping so a quick reconnect keeps the session's retry alive.
+		private const val ABSENT_GRACE_MS = 8_000L
 
-        // On a cold start the HU drops its first ACL ~0.5 s in and re-pages. An L2CAP channel pending at
-        // that drop makes the phone re-page too; the pages collide (CONTROLLER_BUSY) and the next link
-        // carries no L2CAP at all until Bluetooth is restarted. So RFCOMM waits for a link this old.
-        private const val SETTLE_MS = 3_000L
-        private const val ACTION_ABSENT = "me.aap.aaproxy.ABSENT"
+		// On a cold start the HU drops its first ACL ~0.5 s in and re-pages. An L2CAP channel pending at
+		// that drop makes the phone re-page too; the pages collide (CONTROLLER_BUSY) and the next link
+		// carries no L2CAP at all until Bluetooth is restarted. So RFCOMM waits for a link this old.
+		private const val SETTLE_MS = 3_000L
 
-        // Notification action: show or hide the navigation hints over the video (NavHud)
-        private const val ACTION_HUD = "me.aap.aaproxy.HUD"
+		// A session ending this fast on the phone side is usually a Gearhead :projection crash at startup
+		private const val EARLY_DROP_MS = 5_000L
+		private const val ACTION_ABSENT = "me.aap.aaproxy.ABSENT"
 
-        // One session against a test head unit at host:port (EXTRA_TARGET), skipping Bluetooth and Wi-Fi
-        private const val ACTION_TEST = "me.aap.aaproxy.TEST"
-        private const val EXTRA_TARGET = "target"
-        private val _status = MutableStateFlow("Stopped")
-        private val _running = MutableStateFlow(false)
-        private var session: Thread? = null
-        val status: StateFlow<String> = _status
-        val running: StateFlow<Boolean> = _running
+		// Notification action: show or hide the navigation hints over the video (NavHud)
+		private const val ACTION_HUD = "me.aap.aaproxy.HUD"
 
-        fun start(ctx: Context) {
-            ctx.startForegroundService(Intent(ctx, ProxyService::class.java))
-        }
+		// One session against a test head unit at host:port (EXTRA_TARGET), skipping Bluetooth and Wi-Fi
+		private const val ACTION_TEST = "me.aap.aaproxy.TEST"
+		private const val EXTRA_TARGET = "target"
 
-        /** A test session: the desktop head unit emulator reached through `adb reverse` (README, "Testing without a car"). */
-        fun startTest(
-            ctx: Context,
-            target: String,
-        ) {
-            ctx.startForegroundService(
-                Intent(ctx, ProxyService::class.java).setAction(ACTION_TEST).putExtra(EXTRA_TARGET, target),
-            )
-        }
+		// 1 is the foreground notification; 2 is Updater.NOTIFICATION
+		private const val HUS_NOTIFICATION = 3
+		private val _status = MutableStateFlow("Stopped")
+		private val _running = MutableStateFlow(false)
+		private val _husDown = MutableStateFlow(false)
+		val husDown: StateFlow<Boolean> = _husDown
+		private var session: Thread? = null
+		val status: StateFlow<String> = _status
+		val running: StateFlow<Boolean> = _running
 
-        // Car went away: debounced stop (see ACTION_ABSENT in onStartCommand), not an immediate teardown.
-        fun carAbsent(ctx: Context) {
-            ctx.startForegroundService(Intent(ctx, ProxyService::class.java).setAction(ACTION_ABSENT))
-        }
+		fun aaSettings() = Intent("com.google.android.projection.gearhead.SETTINGS")
+			.setPackage("com.google.android.projection.gearhead")
 
-        // Stop during a live session: how long it has to end for the phone (Navigation, map window, goodbye) before it is cut
-        private const val QUIT_MS = 3_000L
-        private val main = Handler(Looper.getMainLooper())
-        private val quitToken = Any()
+		fun start(ctx: Context) {
+			ctx.startForegroundService(Intent(ctx, ProxyService::class.java))
+		}
 
-        // A Stop is ending the live session; the session loop must not start another
-        @Volatile private var quitting = false
+		/** A test session, e.g. with the Desktop Head Unit reached through `adb reverse` (see README). */
+		fun startTest(ctx: Context, target: String) {
+			ctx.startForegroundService(
+				Intent(ctx, ProxyService::class.java).setAction(ACTION_TEST).putExtra(EXTRA_TARGET, target)
+			)
+		}
 
-        // Losing both sockets at once leaves Android Auto a dead client that crashes its next session when a full-screen
-        // app (Fermata) was on: a live session first ends for the phone as on car power-off, then the service stops itself.
-        fun stop(ctx: Context) {
-            val app = ctx.applicationContext
-            val stop = { app.stopService(Intent(app, ProxyService::class.java)) }
-            if (quitting) return
-            if (_running.value && Native.quit()) {
-                quitting = true
-                Log.i(TAG, "Status: Stopping")
-                _status.value = "Stopping"
-                main.postAtTime({ stop() }, quitToken, SystemClock.uptimeMillis() + QUIT_MS)
-            } else {
-                stop()
-            }
-        }
-    }
+		// Car went away: debounced stop (see ACTION_ABSENT in onStartCommand), not an immediate teardown.
+		fun carAbsent(ctx: Context) {
+			ctx.startForegroundService(Intent(ctx, ProxyService::class.java).setAction(ACTION_ABSENT))
+		}
 
-    private var own: Thread? = null
+		// Stop during a live session: how long it has to end for the phone (Navigation, map window, goodbye) before it is cut
+		private const val QUIT_MS = 3_000L
+		private val main = Handler(Looper.getMainLooper())
+		private val quitToken = Any()
 
-    // host:port of a test head unit for this instance's session; null for the car
-    @Volatile private var test: String? = null
+		// A Stop is ending the live session; the session loop must not start another
+		@Volatile private var quitting = false
 
-    // Session thread only: the bootstrap kept open across a car-requested restart
-    private var boot: CarBootstrap? = null
+		// Losing both sockets at once leaves Android Auto a dead client that crashes its next session when a full-screen
+		// app (Fermata) was on: a live session first ends for the phone as on car power-off, then the service stops itself.
+		fun stop(ctx: Context) {
+			val app = ctx.applicationContext
+			val stop = { app.stopService(Intent(app, ProxyService::class.java)) }
+			if (quitting) return
+			if (_running.value && Native.quit()) {
+				quitting = true
+				Log.i(TAG, "Status: Stopping")
+				_status.value = "Stopping"
+				main.postAtTime({ stop() }, quitToken, SystemClock.uptimeMillis() + QUIT_MS)
+			} else {
+				stop()
+			}
+		}
+	}
 
-    // Session thread only: the car Wi-Fi kept joined along with boot
-    private var wifi: CarWifi? = null
+	private var own: Thread? = null
 
-    // elapsedRealtime when the car's link last came up; 0 while it is absent
-    @Volatile private var linkUp = 0L
+	// Session thread only: the bootstrap kept open across a car-requested restart
+	private var boot: CarBootstrap? = null
 
-    // True while Native.run relays a session. The adapter leaves Bluetooth once Wi-Fi is up (even mid-session on a
-    // cold start), so its absence must not stop a live session: a car power-off ends it through the sockets instead.
-    @Volatile private var active = false
-    private val stop = CountDownLatch(1)
-    private val stopped get() = stop.count == 0L
+	// Session thread only: the car Wi-Fi kept joined along with boot
+	private var wifi: CarWifi? = null
 
-    // Closeables of the current attempt; guarded by itself, also serializes against stop
-    private val open = ArrayList<Closeable>()
-    private val nm by lazy { getSystemService(NotificationManager::class.java) }
-    private val handler = Handler(Looper.getMainLooper())
-    private val stopSoon =
-        Runnable {
-            if (!active) {
-                Log.i(TAG, "Car absent; grace elapsed, stopping")
-                stopSelf()
-            }
-        }
+	// Session thread only: endpoint of the active bootstrap, kept for one TCP-only retry after an early drop
+	private var endpoint: CarEndpoint? = null
 
-    override fun onBind(intent: Intent?) = null
+	// host:port of a test head unit for this instance's session; null for the car
+	@Volatile private var test: String? = null
 
-    override fun onCreate() {
-        super.onCreate()
-        Diag.update(this)
-        Overlay.app = application
-        registerReceiver(
-            Overlay.receiver,
-            IntentFilter(Overlay.ACTION),
-            Overlay.PERMISSION,
-            null,
-            RECEIVER_EXPORTED,
-        )
-        registerReceiver(
-            NavShare.receiver,
-            IntentFilter(NavShare.ACTION_NAV_SHOWN),
-            Overlay.PERMISSION,
-            null,
-            RECEIVER_EXPORTED,
-        )
-        // Exported, as an app's would be (protected by the permission): Android 14+ does not deliver implicit broadcasts
-        // to unexported receivers, not even the app's own
-        registerReceiver(
-            NavShare.testReceiver,
-            IntentFilter(NavShare.ACTION_NAV),
-            Overlay.PERMISSION,
-            null,
-            RECEIVER_EXPORTED,
-        )
-    }
+	// elapsedRealtime when the car's link last came up; 0 while it is absent
+	@Volatile private var linkUp = 0L
 
-    override fun onStartCommand(
-        intent: Intent?,
-        flags: Int,
-        startId: Int,
-    ): Int {
-        nm.createNotificationChannel(NotificationChannel("proxy", "Proxy", NotificationManager.IMPORTANCE_LOW))
-        startForeground(1, notification(_status.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        if (intent?.action == ACTION_HUD) {
-            Prefs(this).run { navHudShow = !navHudShow }
-            NavHud.refresh()
-            nm.notify(1, notification(_status.value))
-            if (own?.isAlive != true) stopSelf()
-            return START_NOT_STICKY
-        }
-        if (intent?.action == ACTION_ABSENT) {
-            linkUp = 0L
-            // A test session does not use the car: its Bluetooth coming and going must not stop it
-            if (test == null) handler.postDelayed(stopSoon, ABSENT_GRACE_MS)
-            return START_NOT_STICKY
-        }
-        linkUp = SystemClock.elapsedRealtime()
-        handler.removeCallbacks(stopSoon)
-        if (own?.isAlive != true) {
-            test = if (intent?.action == ACTION_TEST) intent.getStringExtra(EXTRA_TARGET) else null
-            synchronized(ProxyService) {
-                val prev = session
-                _running.value = true
-                // Sessions never overlap: wait for the previous instance's session to finish
-                own =
-                    Thread({
-                        prev?.join()
-                        run()
-                    }, "aaproxy-session").also {
-                        session = it
-                        it.start()
-                    }
-            }
-        }
-        return START_NOT_STICKY
-    }
+	// True while Native.run relays a session. The adapter leaves Bluetooth once Wi-Fi is up (even mid-session on a
+	// cold start), so its absence must not stop a live session: a car power-off ends it through the sockets instead.
+	@Volatile private var active = false
+	private val stop = CountDownLatch(1)
+	private val stopped get() = stop.count == 0L
 
-    override fun onDestroy() {
-        main.removeCallbacksAndMessages(quitToken)
-        quitting = false
-        handler.removeCallbacks(stopSoon)
-        unregisterReceiver(Overlay.receiver)
-        unregisterReceiver(NavShare.receiver)
-        unregisterReceiver(NavShare.testReceiver)
-        Overlay.hide()
-        Overlay.hideHud()
-        Overlay.broadcast(this, Intent(Overlay.ACTION_STOPPED))
-        synchronized(open) { stop.countDown() }
-        closeAll()
-        super.onDestroy()
-    }
+	// Closeables of the current attempt; guarded by itself, also serializes against stop
+	private val open = ArrayList<Closeable>()
+	private val nm by lazy { getSystemService(NotificationManager::class.java) }
+	private val handler = Handler(Looper.getMainLooper())
+	private val stopSoon =
+		Runnable {
+			if (!active) {
+				Log.i(TAG, "Car absent; grace elapsed, stopping")
+				stopSelf()
+			}
+		}
 
-    private fun notification(text: String): Notification {
-        val prefs = Prefs(this)
-        return Notification
-            .Builder(this, "proxy")
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("AA Proxy")
-            .setContentText(text)
-            .setOngoing(true)
-            .setContentIntent(
-                PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE),
-            ).apply {
-                if (prefs.navHud) {
-                    val ctx = this@ProxyService
-                    val hud =
-                        PendingIntent.getService(
-                            ctx,
-                            1,
-                            Intent(ctx, ProxyService::class.java).setAction(ACTION_HUD),
-                            PendingIntent.FLAG_IMMUTABLE,
-                        )
-                    val label = getString(if (prefs.navHudShow) R.string.hud_action_hide else R.string.hud_action_show)
-                    addAction(Notification.Action.Builder(null, label, hud).build())
-                }
-            }.build()
-    }
+	override fun onBind(intent: Intent?) = null
 
-    private fun status(s: String) {
-        Log.i(TAG, "Status: $s")
-        _status.value = s
-        synchronized(open) { if (!stopped) nm.notify(1, notification(s)) }
-    }
+	override fun onCreate() {
+		super.onCreate()
+		Diag.update(this)
+		Overlay.app = application
+		registerReceiver(
+			Overlay.receiver,
+			IntentFilter(Overlay.ACTION),
+			Overlay.PERMISSION,
+			null,
+			RECEIVER_EXPORTED
+		)
+		registerReceiver(
+			NavShare.receiver,
+			IntentFilter(NavShare.ACTION_NAV_SHOWN),
+			Overlay.PERMISSION,
+			null,
+			RECEIVER_EXPORTED
+		)
+		// Exported, as an app's would be (protected by the permission): Android 14+ does not deliver implicit broadcasts
+		// to unexported receivers, not even the app's own
+		registerReceiver(
+			NavShare.testReceiver,
+			IntentFilter(NavShare.ACTION_NAV),
+			Overlay.PERMISSION,
+			null,
+			RECEIVER_EXPORTED
+		)
+	}
 
-    private fun <T : Closeable> track(c: T): T {
-        synchronized(open) { if (!stopped) return c.also(open::add) }
-        release(c)
-        throw IOException("Stopped")
-    }
+	override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+		nm.createNotificationChannel(NotificationChannel("proxy", "Proxy", NotificationManager.IMPORTANCE_LOW))
+		startForeground(1, notification(_status.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+		if (intent?.action == ACTION_HUD) {
+			Prefs(this).run { navHudShow = !navHudShow }
+			NavHud.refresh()
+			nm.notify(1, notification(_status.value))
+			if (own?.isAlive != true) stopSelf()
+			return START_NOT_STICKY
+		}
+		if (intent?.action == ACTION_ABSENT) {
+			linkUp = 0L
+			// A test session does not use the car: its Bluetooth coming and going must not stop it
+			if (test == null) handler.postDelayed(stopSoon, ABSENT_GRACE_MS)
+			return START_NOT_STICKY
+		}
+		linkUp = SystemClock.elapsedRealtime()
+		handler.removeCallbacks(stopSoon)
+		if (own?.isAlive != true) {
+			test = if (intent?.action == ACTION_TEST) intent.getStringExtra(EXTRA_TARGET) else null
+			synchronized(ProxyService) {
+				val prev = session
+				_running.value = true
+				// Sessions never overlap: wait for the previous instance's session to finish
+				own =
+					Thread({
+						prev?.join()
+						run()
+					}, "aaproxy-session").also {
+						session = it
+						it.start()
+					}
+			}
+		}
+		return START_NOT_STICKY
+	}
 
-    private fun closeAll(vararg keep: Closeable?) =
-        synchronized(open) {
-            open.filter { c -> keep.none { it === c } }.also(open::removeAll)
-        }.forEach(::release)
+	override fun onDestroy() {
+		main.removeCallbacksAndMessages(quitToken)
+		quitting = false
+		handler.removeCallbacks(stopSoon)
+		unregisterReceiver(Overlay.receiver)
+		unregisterReceiver(NavShare.receiver)
+		unregisterReceiver(NavShare.testReceiver)
+		Overlay.hide()
+		Overlay.hideHud()
+		Overlay.broadcast(this, Intent(Overlay.ACTION_STOPPED))
+		synchronized(open) { stop.countDown() }
+		_husDown.value = false
+		nm.cancel(HUS_NOTIFICATION)
+		closeAll()
+		super.onDestroy()
+	}
 
-    // Native holds dups of the socket fds; only shutdown unblocks it
-    private fun release(c: Closeable) {
-        if (c is Socket) {
-            runCatching { c.shutdownInput() }
-            runCatching { c.shutdownOutput() }
-        }
-        runCatching { c.close() }
-    }
+	private fun notification(text: String): Notification {
+		val prefs = Prefs(this)
+		return Notification
+			.Builder(this, "proxy")
+			.setSmallIcon(R.drawable.ic_notification)
+			.setContentTitle("AA Proxy")
+			.setContentText(text)
+			.setOngoing(true)
+			.setContentIntent(
+				PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+			).apply {
+				if (prefs.navHud) {
+					val ctx = this@ProxyService
+					val hud =
+						PendingIntent.getService(
+							ctx,
+							1,
+							Intent(ctx, ProxyService::class.java).setAction(ACTION_HUD),
+							PendingIntent.FLAG_IMMUTABLE
+						)
+					val label = getString(if (prefs.navHudShow) R.string.hud_action_hide else R.string.hud_action_show)
+					addAction(Notification.Action.Builder(null, label, hud).build())
+				}
+			}.build()
+	}
 
-    private fun run() {
-        try {
-            session()
-        } catch (e: Throwable) {
-            Log.e(TAG, "Session failed", e)
-            status("Error: ${e.message}")
-        } finally {
-            if (stopped) _status.value = "Stopped" else stopSelf()
-            synchronized(ProxyService) { if (session === Thread.currentThread()) _running.value = false }
-        }
-    }
+	private fun status(s: String) {
+		Log.i(TAG, "Status: $s")
+		_status.value = s
+		synchronized(open) { if (!stopped) nm.notify(1, notification(s)) }
+	}
 
-    @SuppressLint("WakelockTimeout")
-    private fun session() {
-        val prefs = Prefs(this)
-        test?.let { return testSession(prefs, it) }
-        val mac = prefs.carAddress ?: return status("Error: no car selected")
-        if (carAssociation(mac) == null) return status("Error: enable auto-start for the car first")
-        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-            return status("Error: Bluetooth permission denied")
-        }
-        if (SDK_INT >= 37 &&
-            checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return status("Error: local network permission denied")
-        }
-        val certs = installCerts()
-        val device = getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(mac)
-        val wake =
-            getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:session")
-                .apply { setReferenceCounted(false) }
-        wake.acquire()
-        try {
-            var attempt = 1
-            while (true) {
-                val (phone, car) =
-                    try {
-                        connect(device)
-                    } catch (e: IOException) {
-                        boot = null
-                        wifi = null
-                        closeAll()
-                        if (stopped) return
-                        Log.w(TAG, "Attempt $attempt failed", e)
-                        status("Error: ${e.message}")
-                        if (attempt++ == ATTEMPTS || stop.await(5, TimeUnit.SECONDS)) return
-                        continue
-                    }
-                val err = relay(phone, car, certs, prefs)
-                // A used-up server accepts but never answers
-                val stale =
-                    err != null && (
-                        err.startsWith("phone: no data") || err == "phone disconnected during handshake" ||
-                            err.endsWith("phone sent no version response")
-                    )
-                status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
-                // The car ends sessions (reset, ByeBye) but may keep its Bluetooth link, so no presence event would restart it.
-                // On power-off the link drops within 1 s; some dongles (AAWireless) also drop Bluetooth after bootstrap, so
-                // linkUp is already 0 when the session ends. Gearhead needs ~0.75 s to tear down: connecting to port 5277
-                // earlier consumes the server's single session. No wait if already absent: stopSoon could fire in it and
-                // replace the error status with "Stopped".
-                if (quitting || stale || linkUp == 0L || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L || quitting) return
-                // After the wait: WifiStartRequest may arrive shortly after the reset
-                boot = boot?.takeIf { it.restartRequested }
-                if (boot == null) wifi = null
-                closeAll(boot, wifi)
-                attempt = 1
-            }
-        } finally {
-            if (wake.isHeld) wake.release()
-        }
-    }
+	// Session thread only: whether the "head unit server is not running" alert is shown
+	// Android kills the idle server's process; without the alert the session waits silently until the car gives up
+	private fun husAlert(down: Boolean) {
+		synchronized(open) {
+			if (stopped || down == _husDown.value) return
+			_husDown.value = down
+			if (!down) return nm.cancel(HUS_NOTIFICATION)
+		}
+		nm.createNotificationChannel(
+			NotificationChannel("hus", getString(R.string.hus_channel), NotificationManager.IMPORTANCE_HIGH)
+		)
+		val action = getString(R.string.hus_down_action)
+		val n =
+			Notification
+				.Builder(this, "hus")
+				.setSmallIcon(R.drawable.ic_notification)
+				.setContentTitle(getString(R.string.hus_down))
+				.setContentText(action)
+				.setStyle(Notification.BigTextStyle().bigText(action))
+				.setAutoCancel(true)
+				.setContentIntent(
+					PendingIntent.getActivity(this, 1, aaSettings(), PendingIntent.FLAG_IMMUTABLE)
+				).build()
+		synchronized(open) { if (!stopped) nm.notify(HUS_NOTIFICATION, n) }
+	}
 
-    /** Relays one session between Android Auto and the car until it ends; the error text, or null. */
-    private fun relay(
-        phone: Socket,
-        car: Socket,
-        certs: java.io.File,
-        prefs: Prefs,
-    ): String? =
-        try {
-            // Read once here, not on the main thread at the first hint
-            if (prefs.navHud) GoogleFonts.get(this, "")
-            NavSound.watch(this, Diag.on)
-            active = true
-            status("Running")
-            handler.removeCallbacks(stopSoon)
-            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-            val phoneFd = ParcelFileDescriptor.fromSocket(phone).detachFd()
-            val carFd =
-                try {
-                    ParcelFileDescriptor.fromSocket(car).detachFd()
-                } catch (e: Throwable) {
-                    ParcelFileDescriptor.adoptFd(phoneFd).close()
-                    throw e
-                }
-            // The identity preset only in test sessions: the car keeps its own name
-            val flags = prefs.flags or if (test != null) prefs.testIdentity shl Native.IDENTITY_SHIFT else 0
-            Native.run(phoneFd, carFd, certs.path, prefs.dpi, flags, if (Diag.on) 1 else 0)
-        } finally {
-            // A grace elapsing between here and run()'s exit would replace the error status with "Stopped"
-            handler.removeCallbacks(stopSoon)
-            active = false
-            NavSound.watch(this, false)
-            handler.post(NavHud::reset)
-            closeAll(boot, wifi)
-        }
+	private fun <T : Closeable> track(c: T): T {
+		synchronized(open) { if (!stopped) return c.also(open::add) }
+		release(c)
+		throw IOException("Stopped")
+	}
 
-    /** One session against a test head unit (no Bluetooth, no car Wi-Fi), e.g. the emulator through `adb reverse`. */
-    private fun testSession(
-        prefs: Prefs,
-        target: String,
-    ) {
-        val host = target.substringBeforeLast(':', "").ifEmpty { "127.0.0.1" }
-        val port = target.substringAfterLast(':').toIntOrNull() ?: return status("Error: test head unit must be host:port")
-        val certs = installCerts()
-        status("Test: connecting to $host:$port")
-        val car =
-            try {
-                track(Socket().apply { tcpNoDelay = true }).apply { connect(InetSocketAddress(host, port), 5_000) }
-            } catch (e: IOException) {
-                closeAll()
-                return status("Error: test head unit: ${e.message}")
-            }
-        val phone =
-            try {
-                headUnitServer()
-            } catch (e: IOException) {
-                closeAll()
-                return
-            }
-        val err = relay(phone, car, certs, prefs)
-        status(err?.let { "Error: $it" } ?: "Stopped")
-    }
+	private fun closeAll(vararg keep: Closeable?) = synchronized(open) {
+		open.filter { c -> keep.none { it === c } }.also(open::removeAll)
+	}.forEach(::release)
 
-    /** Connects to Android Auto's head unit server, waiting for it; exactly once per session. */
-    private fun headUnitServer(): Socket {
-        status("Waiting for Android Auto head unit server")
-        // Each accepted connection consumes the server's single session
-        while (true) {
-            try {
-                return track(Socket(InetAddress.getLoopbackAddress(), 5277).apply { tcpNoDelay = true })
-            } catch (_: ConnectException) {
-                if (stop.await(1, TimeUnit.SECONDS)) throw IOException("Stopped")
-            }
-        }
-    }
+	// Native holds dups of the socket fds; only shutdown unblocks it
+	private fun release(c: Closeable) {
+		if (c is Socket) {
+			runCatching { c.shutdownInput() }
+			runCatching { c.shutdownOutput() }
+		}
+		runCatching { c.close() }
+	}
 
-    // Car first: it refused RFCOMM when bootstrap ran after the AA session started; the AA server tolerates idle
-    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    private fun connect(device: BluetoothDevice): Pair<Socket, Socket> {
-        val resume = boot != null
-        val bootstrap = boot ?: track(CarBootstrap(device) { linkUp != 0L && SystemClock.elapsedRealtime() - linkUp >= SETTLE_MS })
-        boot = bootstrap
-        status(if (resume) "Car requested a new session" else "Connecting to car")
-        Diag.log {
-            getSystemService(BluetoothManager::class.java).adapter.run {
-                "Car bond=${device.bondState} hfp=${getProfileConnectionState(BluetoothProfile.HEADSET)} " +
-                    "a2dp=${getProfileConnectionState(BluetoothProfile.A2DP)}"
-            }
-        }
-        val ep = if (resume) bootstrap.endpoint() else bootstrap.start()
-        val old = wifi
-        val joined = old?.joined(ep.wifi)
-        var car: Socket? = null
-        if (joined != null) {
-            Diag.log { "Reusing car Wi-Fi $joined" }
-            bootstrap.sendConnectStatus()
-            status("Connecting to head unit")
-            try {
-                car = old.connectTcp(joined, ep.ip, ep.port, 3_000)
-            } catch (e: IOException) {
-                Log.w(TAG, "Car Wi-Fi reuse failed", e)
-            }
-        }
-        if (car == null) {
-            if (old != null) Diag.log { "Rejoining car Wi-Fi" }
-            closeAll(bootstrap)
-            val new = track(CarWifi(this))
-            wifi = new
-            status("Joining ${ep.wifi.ssid}")
-            val net = new.connect(ep.wifi)
-            if (joined == null) bootstrap.sendConnectStatus()
-            status("Connecting to head unit")
-            car = new.connectTcp(net, ep.ip, ep.port)
-        }
-        track(car)
-        // Last step: each accepted connection consumes the server's single session
-        return headUnitServer() to car
-    }
+	private fun run() {
+		try {
+			session()
+		} catch (e: Throwable) {
+			Log.e(TAG, "Session failed", e)
+			status("Error: ${e.message}")
+		} finally {
+			if (stopped) _status.value = "Stopped" else stopSelf()
+			synchronized(ProxyService) { if (session === Thread.currentThread()) _running.value = false }
+		}
+	}
+
+	@SuppressLint("WakelockTimeout")
+	private fun session() {
+		val prefs = Prefs(this)
+		val target = test
+		val device =
+			if (target != null) {
+				null
+			} else {
+				val mac = prefs.carAddress ?: return status("Error: no car selected")
+				if (carAssociation(mac) == null) return status("Error: enable auto-start for the car first")
+				if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+					return status("Error: Bluetooth permission denied")
+				}
+				getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(mac)
+			}
+		if (SDK_INT >= 37 &&
+			checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+		) {
+			return status("Error: local network permission denied")
+		}
+		val certs = installCerts()
+		val wake =
+			getSystemService(PowerManager::class.java)
+				.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:session")
+				.apply { setReferenceCounted(false) }
+		wake.acquire()
+		try {
+			var attempt = 1
+			var next: Pair<Socket, Socket>? = null
+			while (true) {
+				val (phone, car) =
+					next?.also { next = null } ?: try {
+						if (device == null) connectTest(target!!) else connect(device)
+					} catch (e: IOException) {
+						boot = null
+						wifi = null
+						endpoint = null
+						closeAll()
+						if (stopped) return
+						Log.w(TAG, "Attempt $attempt failed", e)
+						status("Error: ${e.message}")
+						if (attempt++ == ATTEMPTS || stop.await(5, TimeUnit.SECONDS)) return
+						continue
+					}
+				val started = SystemClock.elapsedRealtime()
+				// Once for the whole session: the receiver, the flags and the core's logging agree
+				val diag = Diag.on
+				// The hints are drawn from it (NavHud); its log lines only with detailed logging
+				val nav =
+					if (prefs.navHud) NavReceiver({ if (diag) Log.i(TAG, it) }, listener = NavHud::feed) else null
+				val err =
+					try {
+						// Read once here, not on the main thread at the first hint
+						if (nav != null) GoogleFonts.get(this, "")
+						NavSound.watch(this, diag)
+						active = true
+						status("Running")
+						handler.removeCallbacks(stopSoon)
+						Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+						val phoneFd = ParcelFileDescriptor.fromSocket(phone).detachFd()
+						val carFd =
+							try {
+								ParcelFileDescriptor.fromSocket(car).detachFd()
+							} catch (e: Throwable) {
+								ParcelFileDescriptor.adoptFd(phoneFd).close()
+								throw e
+							}
+						// The channel only with a receiver; the identity preset only in test sessions: the car keeps its own name
+						val flags =
+							(prefs.flags and Native.FLAG_NAV_HUD.inv()) or
+								(if (nav != null) Native.FLAG_NAV_HUD else 0) or
+								(if (target != null) prefs.testIdentity shl Native.IDENTITY_SHIFT else 0)
+						Overlay.nav = nav
+						Native.run(phoneFd, carFd, certs.path, prefs.dpi, flags, if (diag) 1 else 0)
+					} finally {
+						Overlay.nav = null
+						// The hints reset after the last state the receiver's worker may still be handing over
+						val reset = Runnable { handler.post(NavHud::reset) }
+						nav?.closeThen(reset) ?: reset.run()
+						// A grace elapsing between here and run()'s exit would replace the error status with "Stopped"
+						handler.removeCallbacks(stopSoon)
+						active = false
+						NavSound.watch(this, false)
+						closeAll(boot, wifi)
+					}
+				val ranMs = SystemClock.elapsedRealtime() - started
+				// A used-up server accepts but never answers
+				val stale =
+					err != null && (
+						err.startsWith("phone: no data") || err == "phone disconnected during handshake" ||
+							err.endsWith("phone sent no version response")
+						)
+				status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
+				// The car ends sessions (reset, ByeBye) but may keep its Bluetooth link, so no presence event would restart it.
+				// On power-off the link drops within 1 s; some dongles (AAWireless) also drop Bluetooth after bootstrap, so
+				// linkUp is already 0 when the session ends. Gearhead needs ~0.75 s to tear down: connecting to port 5277
+				// earlier consumes the server's single session. No wait if already absent: stopSoon could fire in it and
+				// replace the error status with "Stopped".
+				if (quitting || stale || target != null || linkUp == 0L || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L ||
+					quitting
+				) {
+					return
+				}
+				// After an early phone drop, retry TCP on the existing car Wi-Fi once before tearing down for RFCOMM
+				val ep = endpoint
+				if (boot?.restartRequested != true && ep != null &&
+					ranMs < EARLY_DROP_MS && (err == null || err.startsWith("phone:"))
+				) {
+					endpoint = null
+					val w = wifi
+					val net = w?.joined(ep.wifi)
+					if (w != null && net != null) {
+						status("Reconnecting to head unit")
+						next =
+							try {
+								val retryCar = track(w.connectTcp(net, ep.ip, ep.port, 3_000))
+								headUnitServer() to retryCar
+							} catch (e: IOException) {
+								closeAll(boot, wifi)
+								if (stopped) return
+								Log.w(TAG, "Car TCP retry failed after ${ranMs}ms", e)
+								null
+							}
+						if (next != null) {
+							Log.i(TAG, "Reconnected car TCP after ${ranMs}ms")
+							attempt = 1
+							continue
+						}
+					}
+				}
+				// After the wait: WifiStartRequest may arrive shortly after the reset
+				boot = boot?.takeIf { it.restartRequested }
+				if (boot == null) {
+					wifi = null
+					endpoint = null
+				}
+				closeAll(boot, wifi)
+				attempt = 1
+			}
+		} finally {
+			if (wake.isHeld) wake.release()
+		}
+	}
+
+	// Car first: it refused RFCOMM when bootstrap ran after the AA session started; the AA server tolerates idle
+	@RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+	private fun connect(device: BluetoothDevice): Pair<Socket, Socket> {
+		val resume = boot != null
+		// Before the car bootstrap, so the server can be started while it runs. Bind, not connect: an accepted
+		// connection uses up the server's session; the bind fails only while the server listens on *:5277.
+		if (!resume) {
+			husAlert(
+				runCatching { Socket().use { it.bind(InetSocketAddress(InetAddress.getLoopbackAddress(), 5277)) } }
+					.isSuccess
+			)
+		}
+		val bootstrap =
+			boot ?: track(CarBootstrap(device) { linkUp != 0L && SystemClock.elapsedRealtime() - linkUp >= SETTLE_MS })
+		boot = bootstrap
+		status(if (resume) "Car requested a new session" else "Connecting to car")
+		Diag.log {
+			getSystemService(BluetoothManager::class.java).adapter.run {
+				"Car bond=${device.bondState} hfp=${getProfileConnectionState(BluetoothProfile.HEADSET)} " +
+					"a2dp=${getProfileConnectionState(BluetoothProfile.A2DP)}"
+			}
+		}
+		val ep = if (resume) bootstrap.endpoint() else bootstrap.start()
+		endpoint = ep
+		val old = wifi
+		val joined = old?.joined(ep.wifi)
+		var car: Socket? = null
+		if (joined != null) {
+			Diag.log { "Reusing car Wi-Fi $joined" }
+			bootstrap.sendConnectStatus()
+			status("Connecting to head unit")
+			try {
+				car = old.connectTcp(joined, ep.ip, ep.port, 3_000)
+			} catch (e: IOException) {
+				Log.w(TAG, "Car Wi-Fi reuse failed", e)
+			}
+		}
+		if (car == null) {
+			if (old != null) Diag.log { "Rejoining car Wi-Fi" }
+			closeAll(bootstrap)
+			val new = track(CarWifi(this))
+			wifi = new
+			status("Joining ${ep.wifi.ssid}")
+			val net = new.connect(ep.wifi)
+			if (joined == null) bootstrap.sendConnectStatus()
+			status("Connecting to head unit")
+			car = new.connectTcp(net, ep.ip, ep.port)
+		}
+		track(car)
+		// Last step: each accepted connection consumes the server's single session
+		return headUnitServer() to car
+	}
+
+	/** A test head unit at host:port instead of the car: no Bluetooth, no car Wi-Fi. */
+	private fun connectTest(target: String): Pair<Socket, Socket> {
+		val host = target.substringBeforeLast(':', "").ifEmpty { "127.0.0.1" }
+		val port = target.substringAfterLast(':').toIntOrNull() ?: throw IOException("test head unit must be host:port")
+		status("Test: connecting to $host:$port")
+		val car = track(Socket().apply { tcpNoDelay = true })
+		car.connect(InetSocketAddress(host, port), 5_000)
+		return headUnitServer() to car
+	}
+
+	/** Connects to Android Auto's head unit server, waiting for it; exactly once per session. */
+	private fun headUnitServer(): Socket {
+		status("Waiting for Android Auto head unit server")
+		while (true) {
+			try {
+				return track(Socket(InetAddress.getLoopbackAddress(), 5277).apply { tcpNoDelay = true })
+					.also { husAlert(false) }
+			} catch (_: ConnectException) {
+				husAlert(true)
+				if (stop.await(1, TimeUnit.SECONDS)) throw IOException("Stopped")
+			}
+		}
+	}
 }

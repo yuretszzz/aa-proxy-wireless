@@ -19,6 +19,8 @@ An Android port of [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs). Many 
 - **No tap restriction** — hides vehicle speed from Android Auto so tap and scroll limits are not triggered while driving.
 - **Video in motion** — hides vehicle motion sensors from Android Auto so video can play while driving. *Warning: watching video while driving is dangerous and may be illegal; the driver is solely responsible.*
 - **Developer mode** — enables Android Auto testing and development capabilities.
+- **Keep playing while the car shows its own screen** — the reverse camera or the car's own menus no longer pause or restart a full-screen app such as Fermata; the picture returns after a short flash of the Android Auto home screen. Off by default.
+- **Return to the map when the car turns off** — when the car disappears mid-session, the proxy presses the car's Navigation key before ending the session, so a session that ends on a full-screen app (e.g. Fermata) does not make the next connection fail. To allow this, the proxy tells Android Auto that the car has a Navigation key (and keeps that key out of the key bindings Android Auto asks of the car). On by default. Whether this is on or not, when the car disappears without saying goodbye, the proxy says goodbye to Android Auto in the car's name.
 - **On-screen notifications API** — allows other apps to draw overlay bitmaps on the car screen.
 - **Automatic updates** — optional daily check against GitHub Releases.
 
@@ -77,7 +79,7 @@ The proxy sends the following broadcasts (guarded by `me.aap.aaproxy.permission.
 
 ## Building from source
 
-Prerequisites (Linux `x86_64` host for the NDK toolchain path in `app/build.gradle.kts`):
+Prerequisites (Linux, Windows or macOS `x86_64` host; `app/build.gradle.kts` picks the matching NDK toolchain):
 
 - JDK 17+
 - Android SDK (compileSdk and NDK versions are defined in [`gradle/libs.versions.toml`](gradle/libs.versions.toml))
@@ -104,6 +106,30 @@ Build and test:
 # Build the Android APK
 ./gradlew :app:assembleRelease
 ```
+
+## Testing without a car
+
+A session can run against Google's Desktop Head Unit (DHU) emulator on a computer instead of the car, without Bluetooth and Wi-Fi: the protocol, the patches and the overlay all work as in the car (the Bluetooth bootstrap and the car Wi-Fi are skipped).
+
+```
+Android Auto <-> proxy <-> phone 127.0.0.1:5000 --adb reverse--> PC :5000 <-> tools/dhu_relay.py <-> PC :5277 <-> DHU
+```
+
+The proxy and the DHU both connect as clients, so `tools/dhu_relay.py` pairs them.
+
+1. Install the DHU: `sdkmanager "extras;google;auto"`.
+2. Connect the phone over USB and run:
+   ```bash
+   adb reverse tcp:5000 tcp:5000
+   python tools/dhu_relay.py
+   ```
+   Do not `adb forward tcp:5277`: the relay listens on port 5277 of the computer.
+3. On the phone, start the Android Auto head unit server (it serves one session per start).
+4. Start the DHU in its own console (it exits when its console closes), e.g. `desktop-head-unit -c config/default_720p.ini`.
+5. In the app: Diagnostics → Test head unit `127.0.0.1:5000` → **Start test session**, once.
+
+The certificates must be the real ones (as for the car): the DHU rejects the test certificates.
+DHU console commands such as `day` and `night` switch the night mode sensor.
 
 ## License
 

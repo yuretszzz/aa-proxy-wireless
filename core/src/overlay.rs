@@ -35,6 +35,7 @@ const START: u16 = MEDIA_MESSAGE_START as u16;
 const STOP: u16 = MEDIA_MESSAGE_STOP as u16;
 const ACK: u16 = MEDIA_MESSAGE_ACK as u16;
 const FOCUS: u16 = MEDIA_MESSAGE_VIDEO_FOCUS_NOTIFICATION as u16;
+const FOCUS_REQUEST: u16 = MEDIA_MESSAGE_VIDEO_FOCUS_REQUEST as u16;
 const SDR: u16 = MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16;
 
 /// Wait for the IDR of a switch; the toggle repeats after it.
@@ -73,8 +74,8 @@ pub trait Codec {
     fn stop(&mut self);
     /// The car's video geometry became known or changed.
     fn screen(&mut self, _size: (i32, i32), _view: [i32; 4], _dpi: i32) {}
-    /// The navigation HUD state changed (`nav`).
-    fn nav(&mut self, _state: &crate::nav::NavState) {}
+    /// The car's night mode report changed (`SENSOR_NIGHT_MODE`), for the navigation hints' colors.
+    fn night(&mut self, _night: bool) {}
 }
 
 #[derive(Default)]
@@ -176,6 +177,8 @@ pub(crate) struct Overlay {
     swallow: u32,
     /// Synthesized acks not yet sent.
     acks: u32,
+    /// Phone video media messages of the current media session not acked to the phone yet.
+    owed: u32,
     /// Current phone video message, if collected rather than forwarded.
     asm: Option<Vec<u8>>,
     /// Current DATA message has an IDR.
@@ -192,9 +195,6 @@ pub(crate) struct Overlay {
     /// Whole messages queued to the car and to the phone.
     car: Vec<Vec<u8>>,
     phone: Vec<Vec<u8>>,
-    /// Diagnostics: log the phone's own key frames while passing through, and the last one's time.
-    diag: bool,
-    last_idr: Option<Instant>,
     /// Keep the screen from the phone while the car shows its own (`set_keep_screen`).
     keep: bool,
     /// The phone's video media session runs (START..STOP).
@@ -202,15 +202,26 @@ pub(crate) struct Overlay {
     /// The car shows its own screen and the phone does not know: phone video is dropped and acked here.
     blind: bool,
     /// The car gave the screen back: blind until a key frame, asked for by a toggle at the next poll and again every
-    /// DEADLINE; the deadline of the toggle (none before it) and whether it was retried.
-    back: Option<(Option<Instant>, bool)>,
+    /// DEADLINE; when the phone is asked next and whether it was asked again.
+    back: Option<(Ask, bool)>,
+    /// The phone asked the car for its own screen (e.g. Android Auto's exit to the car's screen): the car's answer is
+    /// the phone's to see.
+    asked: bool,
     /// The rest of a dropped phone video message.
     skip: bool,
+    /// The message collected is a phone CODEC_CONFIG sent while blind: it is not delivered, but its SPS+PPS are what
+    /// the phone's next key frames refer to.
+    hide: bool,
     /// The phone IDR that ends blindness is collected, to put the phone's SPS+PPS in front if it has none: the car's
     /// decoder may still hold the transcoder's, or have been reset by its own screen.
     resume: bool,
+    /// Diagnostics: log the phone's own key frames while passing through, and the last one's time.
+    diag: bool,
+    last_idr: Option<Instant>,
     /// Diagnostics: video flow per STATS period.
     stats: Stats,
+    /// The car's night mode last handed to the codec.
+    night: Option<bool>,
 }
 
 /// Diagnostics: what the phone sends and how fast the car acks it, logged every STATS. The ack delay is measured only for
@@ -296,6 +307,16 @@ impl Stats {
     }
 }
 
+/// When the phone is next asked for a key frame for the car's screen.
+#[derive(Clone, Copy, Debug)]
+enum Ask {
+    /// At the next poll.
+    Now,
+    /// A [`DEADLINE`] after the next poll.
+    Later,
+    At(Instant),
+}
+
 fn projected(f: VideoFocusMode) -> bool {
     matches!(
         f,
@@ -350,6 +371,7 @@ impl Overlay {
             pre: Vec::new(),
             swallow: 0,
             acks: 0,
+            owed: 0,
             asm: None,
             idr: false,
             busy: false,
@@ -360,16 +382,37 @@ impl Overlay {
             bitrate: 8_000_000,
             car: Vec::new(),
             phone: Vec::new(),
-            diag: false,
-            last_idr: None,
             keep: false,
             started: false,
             blind: false,
             back: None,
+            asked: false,
             skip: false,
+            hide: false,
             resume: false,
+            diag: false,
+            last_idr: None,
             stats: Stats::new(now),
+            night: None,
         }
+    }
+
+    /// Hands the car's night mode to the app when it changes.
+    pub fn set_night(&mut self, night: Option<bool>) {
+        let Some(n) = night.filter(|&n| self.night != Some(n)) else {
+            return;
+        };
+        self.night = Some(n);
+        if let Some(c) = self.codec.as_mut() {
+            c.night(n);
+        }
+    }
+
+    /// Diagnostics: logs how often the phone sends a key frame by itself (in pass-through, no focus toggles), to see
+    /// whether a switch could wait for one instead of forcing it (which flashes Android Auto's navigation), and the
+    /// video flow every STATS.
+    pub fn set_diag(&mut self, diag: bool) {
+        self.diag = diag;
     }
 
     /// When the car shows its own screen (reverse camera, its menus), the phone is not told: Android Auto keeps its
@@ -377,19 +420,6 @@ impl Overlay {
     /// is dropped and acked in the car's name. When the car gives the screen back, a toggle gets a key frame for it.
     pub fn set_keep_screen(&mut self, on: bool) {
         self.keep = on;
-    }
-
-    /// Diagnostics: logs how often the phone sends a key frame by itself (in pass-through, no focus toggles), to see
-    /// whether a switch could wait for one instead of forcing it (which flashes Android Auto's navigation).
-    pub fn set_diag(&mut self, diag: bool) {
-        self.diag = diag;
-    }
-
-    /// Hands a navigation HUD state change to the app.
-    pub fn nav(&mut self, state: &crate::nav::NavState) {
-        if let Some(c) = self.codec.as_mut() {
-            c.nav(state);
-        }
     }
 
     /// Completes when outputs or a want change are pending.
@@ -408,7 +438,17 @@ impl Overlay {
             return Ok(false);
         }
         if h.flags & FIRST != 0 {
+            if self.asm.is_some() {
+                return Err(format!(
+                    "channel {}: new message before the previous one ended",
+                    h.ch
+                )
+                .into());
+            }
             let id = plain.first_chunk().map(|b| u16::from_be_bytes(*b));
+            if matches!(id, Some(DATA | CFG)) {
+                self.owed += 1;
+            }
             if self.diag && id == Some(DATA) {
                 self.stats.frames += 1;
                 self.stats.bytes += plain.len().max(h.total as usize) as u64;
@@ -419,20 +459,38 @@ impl Overlay {
                     info!("overlay: key frame for the car's screen, passing through again");
                     self.blind = false;
                     self.back = None;
+                    // A toggle still due would take the screen from the phone once more.
+                    self.due = false;
                     self.resume = id == Some(DATA);
+                } else if id == Some(CFG) {
+                    // A config the encoder starts or changes with: the key frame that ends blindness may come without it.
+                    self.acks += 1;
+                    self.hide = true;
+                    self.asm = Some(Vec::with_capacity((h.total as usize).min(MAX_AU)));
                 } else {
                     self.acks += 1;
                     self.skip = !last;
                     return Ok(false);
                 }
             }
-            if self.asm.is_some() {
-                return Err(format!(
-                    "channel {}: new message before the previous one ended",
-                    h.ch
-                )
-                .into());
+        }
+        if self.hide {
+            let Some(msg) = &mut self.asm else {
+                self.hide = false;
+                return Ok(false);
+            };
+            msg.extend_from_slice(plain);
+            if msg.len() > MAX_AU {
+                return Err(format!("channel {}: message exceeds {MAX_AU} bytes", h.ch).into());
             }
+            if let Some(msg) = self.asm.take_if(|_| last) {
+                self.hide = false;
+                self.cache(msg.get(2..).unwrap_or_default());
+            }
+            return Ok(false);
+        }
+        if h.flags & FIRST != 0 {
+            let id = plain.first_chunk().map(|b| u16::from_be_bytes(*b));
             let collect = match id {
                 // Pass gets the phone cfg from CODEC_CONFIG only.
                 Some(DATA) if self.state == State::Pass && !self.resume => {
@@ -511,7 +569,7 @@ impl Overlay {
                         .video_configs
                         .iter()
                         .map(|c| {
-                            // An omitted frame_rate means the enum's first value, VIDEO_FPS_60
+                            // frame_rate() maps an omitted or unknown value to the proto2 default, VIDEO_FPS_60
                             let fps = match c.frame_rate() {
                                 VideoFrameRateType::VIDEO_FPS_60 => 60,
                                 VideoFrameRateType::VIDEO_FPS_30 => 30,
@@ -526,30 +584,60 @@ impl Overlay {
             FOCUS if self.video == Some(ch) => {
                 if let Ok(n) = VideoFocusNotification::parse_from_bytes(&msg[2..]) {
                     let f = n.focus();
+                    if take(&mut self.asked) && !projected(f) {
+                        if self.blind {
+                            info!("overlay: the phone asked for the car's screen itself");
+                            self.blind = false;
+                            self.back = None;
+                            self.due = false;
+                        }
+                        self.focus = f;
+                        return true;
+                    }
                     if self.blind {
                         if !projected(f) {
-                            // Took it again before the key frame came: a late one is dropped too.
+                            // Took it again before the key frame came: a late one is dropped too, and no toggle is due.
                             self.back = None;
-                        } else if self.back.is_none() {
-                            info!("overlay: the car gave the screen back, asking the phone for a key frame");
+                            self.due = false;
+                        } else if !self.started {
+                            // No video to recover: the phone's next media session starts with a config and a key frame.
+                            info!(
+                                "overlay: the car gave the screen back, no phone video meanwhile"
+                            );
+                            self.blind = false;
+                            self.back = None;
+                            self.due = false;
                             self.focus = f;
-                            self.back = Some((None, false));
-                            self.inbox.wake.notify_one();
+                        } else {
+                            self.focus = f;
+                            if self.back.is_none() {
+                                info!("overlay: the car gave the screen back, asking the phone for a key frame");
+                                self.back = Some((Ask::Now, false));
+                                self.inbox.wake.notify_one();
+                            }
                         }
                         return false;
                     }
-                    if self.keep && self.started && !projected(f) {
+                    // Only H.264 key frames are recognised to resume at.
+                    if self.keep && self.started && self.h264 && !projected(f) {
                         self.go_blind();
                         return false;
                     }
                     self.focus = f;
                 }
             }
-            ACK if self.video == Some(ch) && self.swallow > 0 => {
+            ACK if self.video == Some(ch) => {
                 if let Ok(mut a) = Ack::parse_from_bytes(&msg[2..]) {
                     let n = a.ack.unwrap_or(1);
                     let k = n.min(self.swallow);
                     self.swallow -= k;
+                    // A late ack of a stopped media session is not for what the current one is owed
+                    if a.session_id() == self.session {
+                        self.owed = self.owed.saturating_sub(n - k);
+                    }
+                    if k == 0 {
+                        return true;
+                    }
                     if n == k {
                         // An ack of 0 stays as is.
                         return n == 0;
@@ -587,16 +675,19 @@ impl Overlay {
             }
         }
         match self.back {
-            Some((None, retried)) => {
-                self.back = Some((Some(now + DEADLINE), retried));
+            // Between STOP and START (a toggle restarts the media session) there is nothing to ask a key frame of.
+            _ if !self.started => {}
+            Some((Ask::Now, retried)) => {
+                self.back = Some((Ask::At(now + DEADLINE), retried));
                 self.toggle(now);
             }
+            Some((Ask::Later, retried)) => self.back = Some((Ask::At(now + DEADLINE), retried)),
             // Never P-frames without their reference: asked again until a key frame, forced or the phone's own, comes.
-            Some((Some(until), retried)) if now >= until => {
+            Some((Ask::At(until), retried)) if now >= until => {
                 if !retried {
                     warn!("overlay: no key frame yet after the car gave the screen back, asking again");
                 }
-                self.back = Some((Some(now + DEADLINE), true));
+                self.back = Some((Ask::At(now + DEADLINE), true));
                 self.toggle(now);
             }
             _ => {}
@@ -654,10 +745,9 @@ impl Overlay {
         phone: impl FnMut(&[u8]) -> crate::Result<()>,
     ) -> crate::Result<()> {
         if self.acks > 0 {
-            let mut a = Ack::new();
-            a.set_session_id(self.session);
-            a.set_ack(take(&mut self.acks));
-            self.phone.push(encode(ACK, &a));
+            let n = take(&mut self.acks);
+            self.owed = self.owed.saturating_sub(n);
+            self.phone.push(self.ack(n));
         }
         self.phone.iter().map(Vec::as_slice).try_for_each(phone)?;
         self.phone.clear();
@@ -666,6 +756,39 @@ impl Overlay {
             self.car.clear();
         }
         Ok(())
+    }
+
+    fn ack(&self, n: u32) -> Vec<u8> {
+        let mut a = Ack::new();
+        a.set_session_id(self.session);
+        a.set_ack(n);
+        encode(ACK, &a)
+    }
+
+    /// One phone frame after the car is gone, dropped by the caller: its video media messages are owed an ack all the same.
+    pub fn discard(&mut self, h: Header, plain: &[u8]) {
+        if self.video != Some(h.ch) || h.flags & FIRST == 0 {
+            return;
+        }
+        match plain.first_chunk().map(|b| u16::from_be_bytes(*b)) {
+            Some(DATA | CFG) => self.owed += 1,
+            Some(START) if h.flags & LAST != 0 => {
+                if let Ok(s) = Start::parse_from_bytes(&plain[2..]) {
+                    self.session = s.session_id();
+                }
+            }
+            Some(STOP) => self.owed = 0,
+            _ => {}
+        }
+    }
+
+    /// After the car is gone: the ack of every phone video message still owed one, so that the phone, which waits for acks
+    /// before it sends more, keeps its video going.
+    pub fn settle(&mut self) -> Option<Vec<u8>> {
+        // Pending synthesized acks are for messages counted in `owed`.
+        self.acks = 0;
+        let n = take(&mut self.owed);
+        (n > 0 && self.video.is_some()).then(|| self.ack(n))
     }
 
     fn wanted(&self) -> bool {
@@ -687,10 +810,15 @@ impl Overlay {
             self.acks += u32::from(self.held.take().is_some());
             self.pass();
         }
-        // A message being collected goes nowhere: its rest is dropped, and it is acked here.
-        if self.asm.take().is_some() {
+        // A message being collected goes nowhere: its rest is dropped (a config only cached), and it is acked here.
+        if let Some(msg) = self.asm.take() {
             self.acks += 1;
-            self.skip = true;
+            if msg.starts_with(&CFG.to_be_bytes()) {
+                self.asm = Some(msg);
+                self.hide = true;
+            } else {
+                self.skip = true;
+            }
         }
         // A toggle still due would make the phone send a key frame for nothing.
         self.due = false;
@@ -718,9 +846,13 @@ impl Overlay {
         self.bytes = 0;
     }
 
-    /// Phone SETUP/START/STOP.
+    /// Phone SETUP/START/STOP and focus requests.
     fn control(&mut self, id: u16, body: &[u8]) {
         match id {
+            FOCUS_REQUEST => {
+                self.asked = VideoFocusRequestNotification::parse_from_bytes(body)
+                    .is_ok_and(|r| !projected(r.mode()));
+            }
             SETUP => {
                 self.h264 = Setup::parse_from_bytes(body)
                     .is_ok_and(|s| s.type_() == MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP)
@@ -732,6 +864,10 @@ impl Overlay {
                 self.session = s.session_id();
                 self.index = s.configuration_index() as usize;
                 self.started = true;
+                // A fresh media session sends a config and a key frame by itself: asked again only if they do not come.
+                if let Some((_, retried)) = self.back {
+                    self.back = Some((Ask::Later, retried));
+                }
                 // A fresh media session sends CODEC_CONFIG and an IDR by itself.
                 if self.state == State::Pass && self.wanted() {
                     info!("overlay: switching in at media start");
@@ -747,6 +883,11 @@ impl Overlay {
                 self.held = None;
                 self.swallow = 0;
                 self.started = false;
+                // Nothing to ask a key frame of until the next START
+                if self.blind {
+                    self.due = false;
+                }
+                self.owed = 0;
                 self.halt();
                 self.pass();
             }
@@ -1304,32 +1445,6 @@ mod tests {
     }
 
     #[test]
-    fn video_stats_count_frames_and_acks() {
-        let mut t = T::new(false);
-        t.ov.set_diag(true);
-        t.send(&cfg(&params()));
-        for i in 0..4 {
-            t.send(&data(i, &p(1)));
-        }
-        // CODEC_CONFIG is not a frame, but awaits its ack like one.
-        assert_eq!((t.ov.stats.frames, t.ov.stats.sent.len()), (4, 5));
-        t.settle(0);
-        assert!(t.ov.stats.sent.is_empty());
-        t.send(&data(5, &p(1)));
-        assert!(t.ov.stats.take(t.now, "x").is_none());
-        let line = t.ov.stats.take(t.now + STATS, "passing through").unwrap();
-        assert!(line.contains("(passing through): phone 0.5 fps"), "{line}");
-        assert!(line.contains("car acked 0.5/s"), "{line}");
-        assert!(line.contains("awaiting ack 1 (peak 5)"), "{line}");
-        // Nothing moved: no line.
-        assert!(t.ov.stats.take(t.now + STATS * 2, "x").is_none());
-        // The car's own screen: dropped frames are not awaited.
-        t.ov.set_keep_screen(true);
-        assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
-        assert!(t.ov.stats.sent.is_empty());
-    }
-
-    #[test]
     fn pass_is_byte_identical() {
         let mut t = T::new(false);
         let msgs = [
@@ -1360,6 +1475,32 @@ mod tests {
             n.set_unsolicited(true);
             self.ov.car(CH, &mut encode(FOCUS, &n))
         }
+    }
+
+    #[test]
+    fn video_stats_count_frames_and_acks() {
+        let mut t = T::new(false);
+        t.ov.set_diag(true);
+        t.send(&cfg(&params()));
+        for i in 0..4 {
+            t.send(&data(i, &p(1)));
+        }
+        // CODEC_CONFIG is not a frame, but awaits its ack like one.
+        assert_eq!((t.ov.stats.frames, t.ov.stats.sent.len()), (4, 5));
+        t.settle(0);
+        assert!(t.ov.stats.sent.is_empty());
+        t.send(&data(5, &p(1)));
+        assert!(t.ov.stats.take(t.now, "x").is_none());
+        let line = t.ov.stats.take(t.now + STATS, "passing through").unwrap();
+        assert!(line.contains("(passing through): phone 0.5 fps"), "{line}");
+        assert!(line.contains("car acked 0.5/s"), "{line}");
+        assert!(line.contains("awaiting ack 1 (peak 5)"), "{line}");
+        // Nothing moved: no line.
+        assert!(t.ov.stats.take(t.now + STATS * 2, "x").is_none());
+        // The car's own screen: dropped frames are not awaited.
+        t.ov.set_keep_screen(true);
+        assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+        assert!(t.ov.stats.sent.is_empty());
     }
 
     #[test]
@@ -1557,6 +1698,210 @@ mod tests {
     }
 
     #[test]
+    fn keep_screen_keeps_a_config_sent_meanwhile() {
+        let mut t = T::new(false);
+        t.ov.set_keep_screen(true);
+        t.send(&cfg(&params()));
+        t.send(&data(1, &idr()));
+        t.settle(0);
+        assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+        let car = t.car.len();
+        // The phone's encoder restarts with other params while the car shows its own screen, the config in two frames.
+        let new = annexb(&[SPS, &[0x68, 0xce, 0x38, 0x80]]);
+        let msg = cfg(&new);
+        t.sent += 1;
+        for (flags, part) in [(FIRST, &msg[..5]), (LAST, &msg[5..])] {
+            let h = Header {
+                ch: CH,
+                flags: ENCRYPTED | flags,
+                total: if flags == FIRST { msg.len() as u32 } else { 0 },
+                hlen: 0,
+                len: part.len(),
+            };
+            assert!(!t.ov.phone(h, part).unwrap());
+        }
+        t.flush();
+        assert_eq!(t.car.len(), car);
+        assert!(!t.car_focus(VIDEO_FOCUS_PROJECTED));
+        t.poll(0);
+        // A toggled key frame without an SPS gets the new params in front.
+        t.send(&data(2, &idr()));
+        assert_eq!(t.car[car..], [data(2, &[new, idr()].concat())]);
+        t.settle(0);
+    }
+
+    #[test]
+    fn keep_screen_drops_a_toggle_still_due() {
+        // Taken again, and given back after the key frame: the toggle the cooldown held back is not sent later.
+        for again in [true, false] {
+            let mut t = T::new(false);
+            t.ov.set_keep_screen(true);
+            t.send(&data(1, &idr()));
+            t.settle(0);
+            assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+            assert!(!t.car_focus(VIDEO_FOCUS_PROJECTED));
+            t.poll(0);
+            t.send(&data(2, &idr()));
+            assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+            assert!(!t.car_focus(VIDEO_FOCUS_PROJECTED));
+            // Within the cooldown of the first toggle: held back
+            t.poll(0);
+            assert_eq!(t.toggles(), 1);
+            if again {
+                assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+            } else {
+                t.send(&data(3, &idr()));
+            }
+            t.poll(1);
+            t.poll(1);
+            assert_eq!(t.toggles(), 1);
+            t.settle(0);
+        }
+    }
+
+    #[test]
+    fn keep_screen_only_for_h264() {
+        let mut t = T::new(false);
+        t.ov.set_keep_screen(true);
+        let mut setup = Setup::new();
+        setup.set_type(MediaCodecType::MEDIA_CODEC_VIDEO_H265);
+        t.send(&encode(SETUP, &setup));
+        t.start();
+        assert!(t.car_focus(VIDEO_FOCUS_NATIVE));
+        assert!(t.car_focus(VIDEO_FOCUS_PROJECTED));
+    }
+
+    #[test]
+    fn keep_screen_without_media_asks_nothing() {
+        // The media session stops and none starts before the car gives the screen back: nothing to recover.
+        let mut t = T::new(false);
+        t.ov.set_keep_screen(true);
+        t.send(&data(1, &idr()));
+        t.settle(0);
+        assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+        t.send(&encode(STOP, &Stop::new()));
+        assert!(!t.car_focus(VIDEO_FOCUS_PROJECTED));
+        t.poll(0);
+        t.poll(10);
+        assert_eq!(t.toggles(), 0);
+        // The next session passes from its start; the car's next own screen is hidden again.
+        let car = t.car.len();
+        t.start();
+        t.send(&cfg(&params()));
+        t.send(&data(2, &idr()));
+        assert_eq!(t.car[car + 1..], [cfg(&params()), data(2, &idr())]);
+        t.settle(0);
+        assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+    }
+
+    #[test]
+    fn keep_screen_waits_for_the_restarted_session() {
+        let mut t = T::new(false);
+        t.ov.set_keep_screen(true);
+        t.send(&data(1, &idr()));
+        t.settle(0);
+        assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+        assert!(!t.car_focus(VIDEO_FOCUS_PROJECTED));
+        t.poll(0);
+        // The toggle stops the media session; no toggles until the next one starts
+        t.send(&encode(STOP, &Stop::new()));
+        t.poll(5);
+        assert_eq!(t.toggles(), 1);
+        // A fresh session gets its time to send a key frame by itself
+        t.start();
+        t.poll(1);
+        assert_eq!(t.toggles(), 1);
+        t.poll(3);
+        assert_eq!(t.toggles(), 2);
+        let car = t.car.len();
+        t.send(&cfg(&params()));
+        t.send(&data(2, &idr()));
+        assert_eq!(t.car[car..], [cfg(&params()), data(2, &idr())]);
+        t.settle(0);
+    }
+
+    #[test]
+    fn keep_screen_lets_the_phone_leave_itself() {
+        // Not hidden: the car's answer to the phone's own request for the car's screen, before or while hidden.
+        for blind in [false, true] {
+            let mut t = T::new(false);
+            t.ov.set_keep_screen(true);
+            t.send(&data(1, &idr()));
+            t.settle(0);
+            if blind {
+                assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+                assert!(!t.car_focus(VIDEO_FOCUS_PROJECTED));
+            }
+            let mut r = VideoFocusRequestNotification::new();
+            r.set_mode(VIDEO_FOCUS_NATIVE);
+            r.set_reason(VideoFocusReason::LAUNCH_NATIVE);
+            t.send(&encode(FOCUS_REQUEST, &r));
+            assert!(t.car_focus(VIDEO_FOCUS_NATIVE));
+            t.poll(10);
+            assert_eq!(t.toggles(), 0);
+            assert!(t.car_focus(VIDEO_FOCUS_PROJECTED));
+            let car = t.car.len();
+            t.send(&data(2, &idr()));
+            assert_eq!(t.car[car..], [data(2, &idr())]);
+            t.settle(0);
+            // The car's own screen later is hidden again.
+            assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+        }
+    }
+
+    #[test]
+    fn keep_screen_caches_a_config_being_collected() {
+        let mut t = T::new(false);
+        t.ov.set_keep_screen(true);
+        t.send(&cfg(&params()));
+        t.send(&data(1, &idr()));
+        t.settle(0);
+        let car = t.car.len();
+        // The car takes the screen between the frames of a new config.
+        let new = annexb(&[SPS, &[0x68, 0xce, 0x38, 0x80]]);
+        let msg = cfg(&new);
+        t.sent += 1;
+        for (flags, part) in [(FIRST, &msg[..5]), (LAST, &msg[5..])] {
+            let h = Header {
+                ch: CH,
+                flags: ENCRYPTED | flags,
+                total: if flags == FIRST { msg.len() as u32 } else { 0 },
+                hlen: 0,
+                len: part.len(),
+            };
+            assert!(!t.ov.phone(h, part).unwrap());
+            if flags == FIRST {
+                assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+            }
+        }
+        assert!(!t.car_focus(VIDEO_FOCUS_PROJECTED));
+        t.poll(0);
+        t.send(&data(2, &idr()));
+        assert_eq!(t.car[car..], [data(2, &[new, idr()].concat())]);
+        t.settle(0);
+    }
+
+    #[test]
+    fn keep_screen_drops_a_toggle_due_at_stop() {
+        let mut t = T::new(false);
+        t.ov.set_keep_screen(true);
+        t.send(&data(1, &idr()));
+        t.settle(0);
+        assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+        assert!(!t.car_focus(VIDEO_FOCUS_PROJECTED));
+        t.poll(0);
+        t.send(&data(2, &idr()));
+        assert!(!t.car_focus(VIDEO_FOCUS_NATIVE));
+        assert!(!t.car_focus(VIDEO_FOCUS_PROJECTED));
+        // Held back by the cooldown, then the media session stops
+        t.poll(0);
+        t.send(&encode(STOP, &Stop::new()));
+        t.poll(2);
+        assert_eq!(t.toggles(), 1);
+        t.settle(0);
+    }
+
+    #[test]
     fn toggle_respects_focus() {
         let mut t = T::new(true);
         t.focus(VIDEO_FOCUS_NATIVE);
@@ -1628,6 +1973,63 @@ mod tests {
             ]
         );
         t.settle(0);
+    }
+
+    /// What the phone is owed once the car is gone: its video messages less the acks it got.
+    #[test]
+    fn settle_acks_what_the_car_did_not() {
+        let mut ov = Overlay::new(None);
+        let mut sdr = ServiceDiscoveryResponse::new();
+        let mut s = Service::new();
+        s.set_id(CH.into());
+        let sink = s.media_sink_service.mut_or_insert_default();
+        sink.set_display_type(DisplayType::DISPLAY_TYPE_MAIN);
+        sink.video_configs.push(VideoConfiguration::new());
+        sdr.services.push(s);
+        assert!(ov.car(0, &mut encode(SDR, &sdr)));
+        let h = |flags| Header {
+            ch: CH,
+            flags,
+            total: 0,
+            hlen: 0,
+            len: 0,
+        };
+        let owed = |ov: &mut Overlay| {
+            ov.settle().map(|m| {
+                assert!(m.starts_with(&ACK.to_be_bytes()));
+                let a = Ack::parse_from_bytes(&m[2..]).unwrap();
+                (a.session_id(), a.ack())
+            })
+        };
+        let mut s = Start::new();
+        s.set_session_id(SESSION);
+        s.set_configuration_index(0);
+        assert!(ov.phone(h(FIRST | LAST), &encode(START, &s)).unwrap());
+        let mut data = DATA.to_be_bytes().to_vec();
+        data.extend_from_slice(&[0; 8]);
+        data.extend_from_slice(b"au");
+        for _ in 0..3 {
+            assert!(ov.phone(h(FIRST | LAST), &data).unwrap());
+        }
+        // A config in two frames is one message
+        let cfg = [&CFG.to_be_bytes()[..], SPS, PPS].concat();
+        // (collected for the car, not relayed frame by frame)
+        assert!(!ov.phone(h(FIRST), &cfg[..4]).unwrap());
+        assert!(!ov.phone(h(LAST), &cfg[4..]).unwrap());
+        let mut a = Ack::new();
+        a.set_session_id(SESSION);
+        a.set_ack(1);
+        assert!(ov.car(CH, &mut encode(ACK, &a)));
+        assert_eq!(owed(&mut ov), Some((SESSION, 3)));
+        assert_eq!(owed(&mut ov), None);
+        // Dropped after the car is gone: owed all the same
+        ov.discard(h(FIRST), &data[..4]);
+        ov.discard(h(LAST), &data[4..]);
+        assert_eq!(owed(&mut ov), Some((SESSION, 1)));
+        // A stopped media session has nothing in flight
+        ov.discard(h(FIRST | LAST), &data);
+        ov.discard(h(FIRST | LAST), &STOP.to_be_bytes());
+        assert_eq!(owed(&mut ov), None);
     }
 
     #[test]
@@ -1874,5 +2276,24 @@ mod tests {
         t.poll(5);
         assert_eq!(t.toggles(), 3);
         t.settle(0);
+    }
+
+    /// A video config without frame_rate is 60 fps (proto2: the enum's first value), not 30.
+    #[test]
+    fn omitted_frame_rate_is_60() {
+        let mut ov = Overlay::new(None);
+        let mut sdr = ServiceDiscoveryResponse::new();
+        let mut s = Service::new();
+        s.set_id(CH.into());
+        let sink = s.media_sink_service.mut_or_insert_default();
+        sink.set_display_type(DisplayType::DISPLAY_TYPE_MAIN);
+        sink.video_configs.push(VideoConfiguration::new());
+        let mut c = VideoConfiguration::new();
+        c.set_frame_rate(VideoFrameRateType::VIDEO_FPS_30);
+        sink.video_configs.push(c);
+        sdr.services.push(s);
+        ov.car(0, &mut encode(SDR, &sdr));
+        let fps: Vec<i32> = ov.configs.iter().map(|c| c.0).collect();
+        assert_eq!(fps, [60, 30]);
     }
 }

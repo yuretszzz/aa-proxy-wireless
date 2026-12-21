@@ -12,15 +12,16 @@ use protobuf::Message;
 pub const FLAG_NO_TAP_RESTRICTION: i32 = 1;
 pub const FLAG_VIDEO_IN_MOTION: i32 = 2;
 pub const FLAG_DEVELOPER_MODE: i32 = 4;
-pub const FLAG_NAV_HUD: i32 = 8;
-/// Tell the phone the head unit speaks protocol 1.7, so Google Maps sends the rich nav data (ETA, lanes, next turn).
-pub const FLAG_PROTO_17: i32 = 32;
-/// When the car vanishes, press its Navigation key before the goodbye: Android Auto leaves a full-screen app (Fermata's
-/// companion display) for the map, so its next session does not crash on that display's dead client.
-pub const FLAG_LEAVE_TO_MAP: i32 = 64;
+/// When the car vanishes mid-session, press its Navigation key for the phone before ending the session: Android Auto leaves
+/// a full-screen app (e.g. Fermata's companion display) for the map, so its next session does not crash on that display.
+pub const FLAG_LEAVE_TO_MAP: i32 = 8;
 /// While the car shows its own screen (reverse camera), keep it from the phone: Android Auto then keeps its displays on and
 /// a full-screen app (Fermata) plays on, as behind another Android Auto app ([`crate::overlay`]).
-pub const FLAG_KEEP_SCREEN: i32 = 128;
+pub const FLAG_KEEP_SCREEN: i32 = 16;
+/// Declare a navigation status (instrument cluster) channel to the phone on the car's behalf, for turn-by-turn data (`nav`).
+pub const FLAG_NAV_HUD: i32 = 32;
+/// Tell the phone the head unit speaks protocol 1.7, so Google Maps sends the rich nav data (ETA, lanes, next turn).
+pub const FLAG_PROTO_17: i32 = 64;
 /// Test sessions only: bits 8..11 pick an identity preset ([`PRESETS`]) the head unit is presented as, to find which fields
 /// make Android Auto take its developer head unit paths (the reconnect crash).
 pub const IDENTITY_SHIFT: i32 = 8;
@@ -67,8 +68,8 @@ impl Opts {
 pub struct Patcher {
     opts: Opts,
     sensor: Option<u8>,
-    /// The HUD navigation channel declared to the phone.
-    nav: Option<u8>,
+    /// The navigation status channel declared to the phone ([`FLAG_NAV_HUD`]).
+    hud: Option<u8>,
     /// The car's last night mode report (`SENSOR_NIGHT_MODE`), for the HUD's colors.
     night: Option<bool>,
     /// The car's last speed (speed_e3 = m/s * 1000); kept for the log and possible future use.
@@ -89,7 +90,7 @@ impl Patcher {
         Self {
             opts,
             sensor: None,
-            nav: None,
+            hud: None,
             night: None,
             speed: None,
             speed_logged: i32::MIN,
@@ -114,8 +115,9 @@ impl Patcher {
         self.opts.proto_17
     }
 
-    pub fn nav(&self) -> Option<u8> {
-        self.nav
+    /// The navigation status channel declared to the phone, once the car's ServiceDiscoveryResponse has passed.
+    pub fn hud(&self) -> Option<u8> {
+        self.hud
     }
 
     pub fn night(&self) -> Option<bool> {
@@ -161,10 +163,10 @@ impl Patcher {
         let id = u16::from_be_bytes(id);
         match channel {
             0 if id == MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 => {
-                let (opts, sensor, nav, input, added_key) = (
+                let (opts, sensor, hud, input, added_key) = (
                     self.opts,
                     &mut self.sensor,
-                    &mut self.nav,
+                    &mut self.hud,
                     &mut self.input,
                     &mut self.nav_key_added,
                 );
@@ -177,7 +179,7 @@ impl Patcher {
                         changed |= added;
                     }
                     if opts.nav_hud {
-                        *nav = crate::nav::declare(sdr);
+                        *hud = crate::nav::declare(sdr);
                         // The HUD follows the car's night mode: sensor batches must be seen
                         if sensor.is_none() {
                             *sensor = sdr
@@ -187,7 +189,7 @@ impl Patcher {
                                 .and_then(|s| u8::try_from(s.id()).ok());
                         }
                     }
-                    changed | nav.is_some()
+                    changed | hud.is_some()
                 })
             }
             ch if ch != 0 && id == SENSOR_MESSAGE_BATCH as u16 => {
@@ -807,19 +809,20 @@ mod tests {
         assert_eq!(Opts::from_flags(0, 0), Opts::default());
         assert_eq!(Opts::from_flags(-1, 0).dpi, 0);
         assert_eq!(Opts::from_flags(65_536, 0).dpi, 0);
+        assert!(Opts::from_flags(0, FLAG_LEAVE_TO_MAP).leave_to_map);
         assert_eq!(
-            Opts::from_flags(160, 15),
+            Opts::from_flags(160, 7),
             Opts {
                 dpi: 160,
                 no_tap_restriction: true,
                 video_in_motion: true,
                 developer_mode: true,
-                nav_hud: true,
                 ..Default::default()
             }
         );
         assert!(Opts::from_flags(0, FLAG_PROTO_17).proto_17);
         assert!(Opts::from_flags(0, FLAG_KEEP_SCREEN).keep_screen);
+        assert!(Opts::from_flags(0, FLAG_NAV_HUD).nav_hud);
     }
 
     #[test]
