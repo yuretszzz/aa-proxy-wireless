@@ -1761,6 +1761,8 @@ mod tests {
                 .services
                 .iter()
                 .all(|s| s.navigation_status_service.is_none()));
+            // The car leaves only once the phone is up: a goodbye is said only to a phone past its handshake
+            p.send(1, ENCRYPTED | FIRST | LAST, 0, b"\x00\x0bpong");
             assert_eq!(id(&p.recv().1), BYE_REQUEST);
             p.send(0, ENCRYPTED | FIRST | LAST, 0, &BYE_RESPONSE.to_be_bytes());
             expect_eof(p);
@@ -1775,6 +1777,7 @@ mod tests {
                 .to_vec();
             sdr.write_to_vec(&mut m).unwrap();
             c.send(0, ENCRYPTED | FIRST | LAST, 0, &m);
+            assert_eq!(c.recv().1, b"\x00\x0bpong");
         };
         let opts = Opts {
             nav_hud: true,
