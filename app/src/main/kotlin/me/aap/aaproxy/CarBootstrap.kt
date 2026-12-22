@@ -220,31 +220,31 @@ class CarBootstrap(private val device: BluetoothDevice, private val ready: () ->
 		Log.i(TAG, "Car endpoint $ip:$port")
 
 		send(WIFI_INFO_REQ)
-		send(START_RSP, encode(listOf(3 to 0L)))
-		repeat(8) {
-			val f = poll(left()) ?: throw timeout()
-			when (f.id) {
-				WIFI_INFO_RSP -> {
-					val m = decode(f.data)
-					return CarEndpoint(
-						ip,
-						port,
-						CarWifiInfo(m.str(1).orEmpty(), m.str(2).orEmpty(), m.str(3).orEmpty(), m.long(4)?.toInt() ?: 0)
-					)
-				}
-
-				// AAWireless gen1 sends WifiStartRequest twice; gearhead answers each one
-				// (WifiInfoRequest + WifiStartResponse), the proxy used to ignore the second.
-				START_REQ -> {
-					Diag.log { "Car re-sent WifiStartRequest, answering again" }
-					send(WIFI_INFO_REQ)
-					send(START_RSP, encode(listOf(3 to 0L)))
-				}
-
-				else -> {
-					Diag.log { "Ignoring car frame ${f.id}" }
-				}
+		// Ottocast stalls if WifiStartResponse precedes its WifiInfoResponse. Sent anyway after 3 s, in case a car waits for it.
+		val fallback = SystemClock.elapsedRealtime() + 3000
+		var pending = true
+		var n = 0
+		while (n < 8) {
+			val f = poll(if (pending) minOf(fallback - SystemClock.elapsedRealtime(), left()) else left())
+			if (f == null && (!pending || left() <= 0)) throw timeout()
+			val info = f?.id == WIFI_INFO_RSP
+			// Before the send: a frame queued behind it would hide a later WifiStartRequest from restartRequested
+			if (info) done = true
+			if (pending && (info || f == null)) {
+				pending = false
+				send(START_RSP, encode(listOf(3 to 0L)))
 			}
+			if (f == null) continue
+			if (info) {
+				val m = decode(f.data)
+				return CarEndpoint(
+					ip,
+					port,
+					CarWifiInfo(m.str(1).orEmpty(), m.str(2).orEmpty(), m.str(3).orEmpty(), m.long(4)?.toInt() ?: 0)
+				)
+			}
+			n++
+			Diag.log { "Ignoring car frame ${f.id}" }
 		}
 		throw IOException("no WifiInfoResponse from car")
 	}
@@ -252,7 +252,8 @@ class CarBootstrap(private val device: BluetoothDevice, private val ready: () ->
 	private fun projection(data: ByteArray): Pair<String, Int>? {
 		val m = decode(data)
 		val ip = m.str(1)?.takeIf {
-			InetAddresses.isNumericAddress(it) && InetAddresses.parseNumericAddress(it) is Inet4Address
+			InetAddresses.isNumericAddress(it) &&
+				InetAddresses.parseNumericAddress(it) is Inet4Address
 		}
 		val port = m.long(2)?.takeIf { it in 1..65535 }?.toInt()
 		return if (ip != null && port != null) ip to port else null
