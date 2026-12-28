@@ -61,8 +61,18 @@ class NavHudTest {
 		assertNull(show(progress(100, 10), t = null))
 		assertNull(show(progress(100, 10), rerouting = true))
 		assertNull(show(progress(null, 10)))
-		val depart = NavigationNextTurnEvent.newBuilder().setEvent(NavigationNextTurnEvent.NextTurnEnum.DEPART_VALUE)
-		assertNull(show(progress(0, 0), t = Turn.Legacy(depart.build())))
+	}
+
+	/** The start of the route: the way without a distance. */
+	@Test
+	fun departure() {
+		val e = NavigationNextTurnEvent.newBuilder().setEvent(NavigationNextTurnEvent.NextTurnEnum.DEPART_VALUE)
+		assertNull(show(progress(0, 0), t = Turn.Legacy(e.build())))
+		val t = Turn.Legacy(e.setRoad("Str. Test").build())
+		val way = Hint(NavigationType.DEPART_VALUE, null, null, 0, "Str. Test")
+		assertEquals(way, show(progress(0, 0), t = t))
+		assertEquals(way, show(null, t = t))
+		assertNull(show(null, rerouting = true, t = t))
 	}
 
 	/** The distance as the phone rounds it, in its unit; else from the meters. */
@@ -71,7 +81,7 @@ class NavHudTest {
 		val left = NavigationType.TURN_NORMAL_LEFT_VALUE
 		val feet = DistanceUnits.FEET_VALUE
 		assertEquals(Hint(left, null, 950.0, feet, "Str. Test"), show(displayed("950", feet)))
-		assertEquals(0.2, show(displayed("0,2", DistanceUnits.MILES_P1_VALUE))!!.distance, 0.0)
+		assertEquals(0.2, show(displayed("0,2", DistanceUnits.MILES_P1_VALUE))!!.distance!!, 0.0)
 		assertEquals(Hint(left, null, 300.0, DistanceUnits.METERS_VALUE, "Str. Test"), show(displayed("?", feet)))
 		assertEquals(
 			Hint(left, null, 1.8, DistanceUnits.KILOMETERS_P1_VALUE, "Str. Test"),

@@ -31,8 +31,8 @@ internal data class Hint(
 	/** A [NavigationType] number. */
 	val maneuver: Int,
 	val exit: Int?,
-	/** In [unit]s, a [DistanceUnits] number. */
-	val distance: Double,
+	/** In [unit]s, a [DistanceUnits] number; null if none to show. */
+	val distance: Double?,
 	val unit: Int,
 	val road: String?
 )
@@ -41,9 +41,11 @@ internal data class Hint(
 internal fun hint(g: Guidance): Hint? {
 	val t = g.turn
 	val p = g.progress
-	if (g.rerouting || t == null || p == null) return null
-	// The start of the route is no maneuver ahead: Google Maps sends it with a distance of 0 until the car moves
-	if (t.maneuver == NavigationType.DEPART_VALUE) return null
+	if (g.rerouting || t == null) return null
+	val road = t.road ?: t.cue
+	// The start of the route: Google Maps sends it with a distance of 0 until the car moves, only the way is of use
+	if (t.maneuver == NavigationType.DEPART_VALUE) return road?.let { Hint(t.maneuver, null, null, 0, it) }
+	if (p == null) return null
 	val m = p.meters
 	val s = p.seconds
 	// Without either the distance is only text for the driver to judge
@@ -52,7 +54,6 @@ internal fun hint(g: Guidance): Hint? {
 	val shown = p.display?.replace(',', '.')?.toDoubleOrNull()?.takeIf {
 		p.unit != DistanceUnits.UNKNOWN_DISTANCE_UNIT_VALUE
 	}
-	val road = t.road ?: t.cue
 	return when {
 		shown != null -> Hint(t.maneuver, t.exit, shown, p.unit, road)
 		m == null -> null
@@ -149,10 +150,11 @@ internal object NavHud {
 		val pad = u * 0.2f
 		val big = text(u * 0.55f, Typeface.DEFAULT_BOLD)
 		val small = text(u * 0.32f, Typeface.DEFAULT)
-		val dist = distance(h)
+		val dist = h.distance?.let { distance(it, h.unit) }
 		val road = h.road?.let { TextUtils.ellipsize(it, small, u * 5f, TextUtils.TruncateAt.END).toString() }
-		val w = 3 * pad + u + maxOf(big.measureText(dist), road?.let(small::measureText) ?: 0f)
-		val textH = big.fontSpacing + if (road == null) 0f else small.fontSpacing
+		val w = 3 * pad + u + maxOf(dist?.let(big::measureText) ?: 0f, road?.let(small::measureText) ?: 0f)
+		val distH = if (dist == null) 0f else big.fontSpacing
+		val textH = distH + if (road == null) 0f else small.fontSpacing
 		val box = RectF(pad, pad, pad + w, pad + 2 * pad + maxOf(u, textH))
 		val bmp = Bitmap.createBitmap((box.right + pad).toInt(), (box.bottom + pad).toInt(), Bitmap.Config.ARGB_8888)
 		val c = Canvas(bmp)
@@ -161,14 +163,14 @@ internal object NavHud {
 		maneuver(c, h, RectF(box.left + pad, top, box.left + pad + u, top + u))
 		val x = box.left + 2 * pad + u
 		val y = box.centerY() - textH / 2
-		c.drawText(dist, x, y - big.fontMetrics.ascent, big)
-		if (road != null) c.drawText(road, x, y + big.fontSpacing - small.fontMetrics.ascent, small)
+		if (dist != null) c.drawText(dist, x, y - big.fontMetrics.ascent, big)
+		if (road != null) c.drawText(road, x, y + distH - small.fontMetrics.ascent, small)
 		return bmp
 	}
 
-	private fun distance(h: Hint): String {
+	private fun distance(value: Double, units: Int): String {
 		val unit =
-			when (h.unit) {
+			when (units) {
 				DistanceUnits.KILOMETERS_VALUE, DistanceUnits.KILOMETERS_P1_VALUE -> MeasureUnit.KILOMETER
 				DistanceUnits.MILES_VALUE, DistanceUnits.MILES_P1_VALUE -> MeasureUnit.MILE
 				DistanceUnits.FEET_VALUE -> MeasureUnit.FOOT
@@ -178,7 +180,7 @@ internal object NavHud {
 		val number = NumberFormat.getInstance().apply { maximumFractionDigits = 1 }
 		return MeasureFormat
 			.getInstance(Locale.getDefault(), MeasureFormat.FormatWidth.SHORT, number)
-			.format(Measure(h.distance, unit))
+			.format(Measure(value, unit))
 	}
 
 	private fun maneuver(c: Canvas, h: Hint, r: RectF) {
