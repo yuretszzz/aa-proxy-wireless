@@ -42,6 +42,8 @@ internal fun hint(g: Guidance): Hint? {
 	val t = g.turn
 	val p = g.progress
 	if (g.rerouting || t == null || p == null) return null
+	// The start of the route is no maneuver ahead: Google Maps sends it with a distance of 0 until the car moves
+	if (t.maneuver == NavigationType.DEPART_VALUE) return null
 	val m = p.meters
 	val s = p.seconds
 	// Without either the distance is only text for the driver to judge
@@ -148,7 +150,7 @@ internal object NavHud {
 		val big = text(u * 0.55f, Typeface.DEFAULT_BOLD)
 		val small = text(u * 0.32f, Typeface.DEFAULT)
 		val dist = distance(h)
-		val road = h.road?.let { TextUtils.ellipsize(it, small, u * 3.5f, TextUtils.TruncateAt.END).toString() }
+		val road = h.road?.let { TextUtils.ellipsize(it, small, u * 5f, TextUtils.TruncateAt.END).toString() }
 		val w = 3 * pad + u + maxOf(big.measureText(dist), road?.let(small::measureText) ?: 0f)
 		val textH = big.fontSpacing + if (road == null) 0f else small.fontSpacing
 		val box = RectF(pad, pad, pad + w, pad + 2 * pad + maxOf(u, textH))

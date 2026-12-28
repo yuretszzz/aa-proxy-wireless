@@ -61,6 +61,8 @@ class NavHudTest {
 		assertNull(show(progress(100, 10), t = null))
 		assertNull(show(progress(100, 10), rerouting = true))
 		assertNull(show(progress(null, 10)))
+		val depart = NavigationNextTurnEvent.newBuilder().setEvent(NavigationNextTurnEvent.NextTurnEnum.DEPART_VALUE)
+		assertNull(show(progress(0, 0), t = Turn.Legacy(depart.build())))
 	}
 
 	/** The distance as the phone rounds it, in its unit; else from the meters. */
