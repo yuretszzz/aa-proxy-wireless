@@ -768,6 +768,7 @@ pub async fn run(
                     })?;
                     // Known once the car's ServiceDiscoveryResponse has passed, before the phone opens channels.
                     nav.set_channel(rw.patcher.hud());
+                    ov.set_night(rw.patcher.night());
                     unbind.ch = rw.patcher.added_nav_key();
                     let p = pump(
                         &mut phone,

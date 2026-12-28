@@ -72,6 +72,8 @@ pub trait Codec {
     fn stop(&mut self);
     /// The car's video geometry became known or changed.
     fn screen(&mut self, _size: (i32, i32), _view: [i32; 4], _dpi: i32) {}
+    /// The car's night mode became known or changed.
+    fn night(&mut self, _on: bool) {}
 }
 
 #[derive(Default)]
@@ -211,6 +213,8 @@ pub(crate) struct Overlay {
     /// The phone IDR that ends blindness is collected, to put the phone's SPS+PPS in front if it has none: the car's
     /// decoder may still hold the transcoder's, or have been reset by its own screen.
     resume: bool,
+    /// The car's night mode last handed to the codec.
+    night: Option<bool>,
 }
 
 /// When the phone is next asked for a key frame for the car's screen.
@@ -296,6 +300,18 @@ impl Overlay {
             skip: false,
             hide: false,
             resume: false,
+            night: None,
+        }
+    }
+
+    /// Hands the car's night mode to the app when it changes.
+    pub fn set_night(&mut self, night: Option<bool>) {
+        if night == self.night {
+            return;
+        }
+        self.night = night;
+        if let (Some(c), Some(on)) = (self.codec.as_mut(), night) {
+            c.night(on);
         }
     }
 

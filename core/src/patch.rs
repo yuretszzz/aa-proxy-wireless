@@ -63,6 +63,8 @@ pub struct Patcher {
     nav_key_added: bool,
     /// The navigation status channel declared to the phone ([`FLAG_NAV_HUD`]).
     hud: Option<u8>,
+    /// The car's last night mode report, for the navigation hint's colors ([`FLAG_NAV_HUD`]).
+    night: Option<bool>,
 }
 
 impl Patcher {
@@ -73,12 +75,17 @@ impl Patcher {
             input: None,
             nav_key_added: false,
             hud: None,
+            night: None,
         }
     }
 
     /// The navigation status channel declared to the phone, once the car's ServiceDiscoveryResponse has passed.
     pub fn hud(&self) -> Option<u8> {
         self.hud
+    }
+
+    pub fn night(&self) -> Option<bool> {
+        self.night
     }
 
     /// The input channel to press the Navigation key on when the car vanishes; None unless declared.
@@ -92,7 +99,7 @@ impl Patcher {
         self.input.filter(|_| self.nav_key_added)
     }
 
-    /// True if car->phone messages on `channel` may be patched, so the relay must deliver them reassembled.
+    /// True if car->phone messages on `channel` may be patched or read, so the relay must deliver them reassembled.
     pub fn wants(&self, channel: u8) -> bool {
         let o = self.opts;
         match channel {
@@ -137,11 +144,27 @@ impl Patcher {
                     if opts.nav_hud {
                         *hud = crate::nav::declare(sdr);
                         changed |= hud.is_some();
+                        // For the night mode reports
+                        if hud.is_some() && sensor.is_none() {
+                            *sensor = sdr
+                                .services
+                                .iter()
+                                .find(|s| s.sensor_source_service.is_some())
+                                .and_then(|s| u8::try_from(s.id()).ok());
+                        }
                     }
                     changed
                 })
             }
-            ch if ch != 0 && id == SENSOR_MESSAGE_BATCH as u16 => apply(msg, patch_batch),
+            ch if ch != 0 && id == SENSOR_MESSAGE_BATCH as u16 => {
+                let (motion, night) = (self.opts.video_in_motion, &mut self.night);
+                apply(msg, |b: &mut SensorBatch| {
+                    if let Some(n) = b.night_mode_data.last() {
+                        *night = Some(n.night_mode());
+                    }
+                    motion && patch_batch(b)
+                })
+            }
             _ => Ok(false),
         }
     }
@@ -524,6 +547,27 @@ mod tests {
 
     fn parse<M: Message>(v: &[u8]) -> M {
         M::parse_from_bytes(&v[2..]).unwrap()
+    }
+
+    /// The navigation hint only reads the sensors: the batch reaches the phone as the car sent it.
+    #[test]
+    fn night_mode_is_read_not_patched() {
+        let mut p = Patcher::new(Opts {
+            nav_hud: true,
+            ..Default::default()
+        });
+        p.car_to_phone(0, &mut sdr()).unwrap();
+        assert!(p.wants(SENSOR_CH));
+        let mut b: SensorBatch = parse(&batch());
+        b.night_mode_data.add().set_night_mode(true);
+        let mut m = frame(SENSOR_MESSAGE_BATCH as u16, &b);
+        let sent = m.clone();
+        assert!(!p.car_to_phone(SENSOR_CH, &mut m).unwrap());
+        assert_eq!(m, sent);
+        assert_eq!(p.night(), Some(true));
+        // A batch without a report keeps the last one
+        p.car_to_phone(SENSOR_CH, &mut batch()).unwrap();
+        assert_eq!(p.night(), Some(true));
     }
 
     fn run(opts: Opts) -> (Patcher, ServiceDiscoveryResponse) {

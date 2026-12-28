@@ -48,6 +48,19 @@ object Overlay {
 	internal var image: Image? = null
 		private set
 
+	/** The navigation hint's own layer, below other apps' images: neither replaces the other. */
+	@Volatile
+	internal var hint: Image? = null
+		private set
+
+	// Main thread
+	private var guiding = false
+
+	/** Height of the visible area of the car's video in pixels; a guess until known. */
+	@Volatile
+	internal var viewHeight = 720
+		private set
+
 	private val main = Handler(Looper.getMainLooper())
 	private val timer = Runnable(::hide)
 
@@ -117,7 +130,19 @@ object Overlay {
 		shown = null
 		main.removeCallbacks(timer)
 		tc?.redraw()
-		Native.overlay(false)
+		Native.overlay(guiding)
+	}
+
+	/**
+	 * Main thread: shows [img] on the hint's layer until the next call. While [on], the transcoder runs also without an
+	 * image: Android Auto flashes its home screen at every switch.
+	 */
+	internal fun hint(img: Image?, on: Boolean) {
+		if (img === hint && on == guiding) return
+		hint = img
+		guiding = on
+		tc?.redraw()
+		Native.overlay(on || image != null)
 	}
 
 	/** Overlay thread: [img] has been composited into a frame, so its countdown starts. */
@@ -162,6 +187,11 @@ object Overlay {
 		tc?.input(buf, ptsUs, key)
 	}
 
+	/** Session thread: the car's night mode became known or changed. */
+	@Suppress("unused") // JNI upcall
+	@JvmStatic
+	fun night(on: Boolean) = NavHud.night(on)
+
 	@Suppress("unused") // JNI upcall
 	@JvmStatic
 	fun screen(
@@ -174,6 +204,7 @@ object Overlay {
 		dpi: Int
 	) {
 		Log.i(TAG, "Screen ${width}x$height, view $vx,$vy ${vw}x$vh, dpi $dpi")
+		viewHeight = vh
 		app?.let {
 			broadcast(
 				it,

@@ -278,13 +278,15 @@ class NavReceiverTest {
 
 	// Runs when a line is logged, in the middle of the worker's round
 	private var onLog: (String) -> Unit = {}
+	private var changes = 0
 	private val r =
 		NavReceiver(
 			{
 				logs.add(it)
 				onLog(it)
 			},
-			Executor { tasks.add(it) }
+			Executor { tasks.add(it) },
+			{ changes++ }
 		)
 
 	private fun offer(id: Int, body: String) = r.offer(id, hex(body))
@@ -303,6 +305,7 @@ class NavReceiverTest {
 		offer(TURN, LEGACY_TURN)
 		work()
 		assertEquals(1, logs.count { it.startsWith("nav: rerouting=") })
+		assertEquals(1, changes)
 	}
 
 	/** A reset drops what is pending and what was published at once. */
@@ -313,6 +316,7 @@ class NavReceiverTest {
 		offer(DISTANCE, LEGACY_DISTANCE)
 		r.offer(STOP, null)
 		assertNull(r.guidance)
+		assertEquals(2, changes)
 		work()
 		assertNull(r.guidance)
 	}

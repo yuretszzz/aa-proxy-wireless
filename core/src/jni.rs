@@ -173,6 +173,13 @@ impl Codec for Jni {
                 .map(drop)
         });
     }
+
+    fn night(&mut self, on: bool) {
+        self.call(jni_str!("night"), |env, class| {
+            env.call_static_method(class, jni_str!("night"), jni_sig!("(Z)V"), &[on.into()])
+                .map(drop)
+        });
+    }
 }
 
 /// Navigation messages for `Overlay.nav`, called on the session thread.
