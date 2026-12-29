@@ -18,6 +18,17 @@ import android.util.Log
 import java.util.Date
 
 /**
+ * Why the proxy draws no hint over the video while a route is guided, null if nothing stops it. [chosen]: the only car apps
+ * to draw over (null: over any), [car]: the one on the car screen (null: unknown, stops nothing).
+ */
+internal fun hintBlocked(noOverlay: Boolean, drawnBy: String?, chosen: Set<String>?, car: String?): String? = when {
+	noOverlay -> "\"Only in apps that draw hints themselves\" is on"
+	drawnBy != null -> "$drawnBy draws them"
+	chosen != null && car != null && car !in chosen -> "$car on the car screen is not a chosen app"
+	else -> null
+}
+
+/**
  * Turn-by-turn hints over the car's video. The core declares a navigation status channel to Android Auto
  * on the car's behalf (`FLAG_NAV_HUD`) and hands every change here; shown near a maneuver, when enabled.
  */
@@ -95,6 +106,18 @@ object NavHud {
 	private var turnBytes: ByteArray? = null
 	private var shown: Overlay.Image? = null
 	private var key: String? = null
+
+	/** What the proxy draws now, or why nothing (null: no route); logged on every change. No navigation data here. */
+	@Volatile
+	internal var outcome: String? = null
+		private set
+
+	/** Main thread. */
+	private fun note(o: String?) {
+		if (o == outcome) return
+		outcome = o
+		if (o != null) Log.i(TAG, "nav: hints: $o")
+	}
 
 	// Main thread: the current rendering (for the overlay and for apps), and the one last sent to apps as PNG, when
 	private var picture: Bitmap? = null
@@ -223,6 +246,7 @@ object NavHud {
 		soundFor = null
 		Overlay.app?.let { if (sentActive) share(it, Prefs(it), null, false, false, null) }
 		state = null
+		note(null)
 		turn = null
 		turnBytes = null
 		hide()
@@ -235,6 +259,13 @@ object NavHud {
 		val s = state
 		if (!prefs.navHud || !prefs.navHudShow || s == null || !s.active) {
 			soundFor = null
+			note(
+				when {
+					s == null || !s.active -> null
+					!prefs.navHud -> "none: turned off in the settings"
+					else -> "none: hidden with the notification's button"
+				}
+			)
 			if (sentActive) share(app, prefs, null, false, false, null)
 			return hide()
 		}
@@ -247,13 +278,12 @@ object NavHud {
 		if (near) chime(app, prefs, s)
 		// Drawn over the car's video by the proxy, unless an app on the car screen draws it itself (Fermata) or the user
 		// leaves it to such apps
-		var own = !prefs.navHudNoOverlay && !NavShare.appDraws()
 		// Only over chosen apps: none unless the car screen shows one of them. Falls open if the service is off.
-		if (own && prefs.navHudOnlyApps && WindowProbe.connected) {
-			val car = Overlay.carApp
-			if (car != null && car !in prefs.navHudApps) own = false
-		}
+		val chosen = if (prefs.navHudOnlyApps && WindowProbe.connected) prefs.navHudApps else null
+		val blocked = hintBlocked(prefs.navHudNoOverlay, NavShare.drawnBy(), chosen, Overlay.carApp)
+		val own = blocked == null
 		if (!near && !prefs.navHudMini) {
+			note("none: ${blocked ?: "far from the maneuver, the small chip is off"}")
 			share(app, prefs, s, false, stale, null)
 			if (!own || !prefs.navHudKeep) return hideOwn()
 			// Every switch of the overlay makes Android Auto flash its navigation full screen, so between maneuvers
@@ -272,7 +302,18 @@ object NavHud {
 			"${if (near) "card" else "chip"}|$stale|${s.rerouting}|${s.maneuver}|${s.exit}|${s.angle}|${distance(app, s)}|" +
 				"${if (street) s.road + "|" + s.cue else ""}|$eta|${s.then}|${s.thenExit}|${s.lanes.contentToString()}|" +
 				"${s.image.size}|${prefs.navHudBar}|${prefs.navHudGreen}|${s.night}|${prefs.navHudX}|${prefs.navHudY}"
-		val b = (if (k == key) picture else null) ?: draw(app, prefs, s, near, stale, street, eta) ?: return hide()
+		val b = (if (k == key) picture else null) ?: draw(app, prefs, s, near, stale, street, eta)
+		if (b == null) {
+			note("none: not rendered")
+			return hide()
+		}
+		note(
+			when {
+				blocked != null -> "none: $blocked"
+				near -> "card"
+				else -> "chip"
+			}
+		)
 		key = k
 		picture = b
 		share(app, prefs, s, near, stale, b)

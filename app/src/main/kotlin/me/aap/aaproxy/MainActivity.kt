@@ -609,15 +609,25 @@ class MainActivity : ComponentActivity() {
 
 	@Composable
 	private fun Status(carName: String?) {
-		val husDown by ProxyService.husDown.collectAsState()
-		if (husDown) {
-			var dismissed by remember { mutableStateOf(false) }
-			var unavailable by remember { mutableStateOf(false) }
+		val hus by ProxyService.hus.collectAsState()
+		if (hus != Hus.OK) {
+			var dismissed by remember(hus) { mutableStateOf(false) }
+			var unavailable by remember(hus) { mutableStateOf(false) }
 			if (!dismissed) {
 				AlertDialog(
 					onDismissRequest = { dismissed = true },
-					title = { Text(stringResource(R.string.hus_down)) },
-					text = { Text(stringResource(if (unavailable) R.string.aa_unavailable else R.string.hus_down_action)) },
+					title = { Text(stringResource(if (hus == Hus.HUNG) R.string.hus_hung else R.string.hus_down)) },
+					text = {
+						Text(
+							stringResource(
+								when {
+									unavailable -> R.string.aa_unavailable
+									hus == Hus.HUNG -> R.string.hus_hung_action
+									else -> R.string.hus_down_action
+								}
+							)
+						)
+					},
 					confirmButton = {
 						if (!unavailable) {
 							TextButton({

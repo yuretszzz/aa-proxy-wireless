@@ -49,7 +49,10 @@ object NavShare {
 	private val expire = Runnable { if (!appDraws()) gone() }
 
 	/** Main thread: an app on the car screen draws the hint itself. */
-	fun appDraws(): Boolean = shownBy != null && SystemClock.elapsedRealtime() - shownAt < SHOWN_MS
+	fun appDraws(): Boolean = drawnBy() != null
+
+	/** Main thread: the app on the car screen that draws the hint itself, null if none. */
+	fun drawnBy(): String? = shownBy?.takeIf { SystemClock.elapsedRealtime() - shownAt < SHOWN_MS }
 
 	private fun gone() {
 		Log.i(TAG, "nav: $shownBy no longer draws the hints")

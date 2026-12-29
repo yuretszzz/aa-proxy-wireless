@@ -35,6 +35,17 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
+/** Android Auto's head unit server as the sessions see it. */
+enum class Hus {
+	OK,
+
+	/** Nothing listens on port 5277: Android killed the idle server's process. */
+	DOWN,
+
+	/** Accepts, but the session got no answers: the server kept a used-up connection (after a long parking). */
+	HUNG
+}
+
 class ProxyService : Service() {
 	companion object {
 		private const val ATTEMPTS = 3
@@ -49,6 +60,9 @@ class ProxyService : Service() {
 
 		// A session ending this fast on the phone side is usually a Gearhead :projection crash at startup
 		private const val EARLY_DROP_MS = 5_000L
+
+		// Refused connections, 1 s apart, before the server counts as not running: after a crash it is back in 1-2 s
+		private const val HUS_RETRIES = 3
 		private const val ACTION_ABSENT = "me.aap.aaproxy.ABSENT"
 
 		// Notification action: show or hide the navigation hints over the video (NavHud)
@@ -60,10 +74,13 @@ class ProxyService : Service() {
 
 		// 1 is the foreground notification; 2 is Updater.NOTIFICATION
 		private const val HUS_NOTIFICATION = 3
+
+		// A hung server fails within ~16 s ("phone: no data for 15s"); a session running longer got its answers
+		private const val HUS_OK_MS = 20_000L
 		private val _status = MutableStateFlow("Stopped")
 		private val _running = MutableStateFlow(false)
-		private val _husDown = MutableStateFlow(false)
-		val husDown: StateFlow<Boolean> = _husDown
+		private val _hus = MutableStateFlow(Hus.OK)
+		val hus: StateFlow<Hus> = _hus
 		private var session: Thread? = null
 		val status: StateFlow<String> = _status
 		val running: StateFlow<Boolean> = _running
@@ -226,8 +243,12 @@ class ProxyService : Service() {
 		Overlay.hideHud()
 		Overlay.broadcast(this, Intent(Overlay.ACTION_STOPPED))
 		synchronized(open) { stop.countDown() }
-		_husDown.value = false
-		nm.cancel(HUS_NOTIFICATION)
+		handler.removeCallbacks(husOk)
+		// HUNG outlives the service: the session gives up on it, and only the user can restart the server
+		if (_hus.value == Hus.DOWN) {
+			_hus.value = Hus.OK
+			nm.cancel(HUS_NOTIFICATION)
+		}
 		closeAll()
 		super.onDestroy()
 	}
@@ -264,23 +285,29 @@ class ProxyService : Service() {
 		synchronized(open) { if (!stopped) nm.notify(1, notification(s)) }
 	}
 
-	// Session thread only: whether the "head unit server is not running" alert is shown
-	// Android kills the idle server's process; without the alert the session waits silently until the car gives up
-	private fun husAlert(down: Boolean) {
+	// Shows or clears the head unit server alert. Android kills the idle server's process (DOWN), and after a long
+	// parking a surviving one may accept and never answer (HUNG); without the alert the car silently fails to connect.
+	// Only the user can start or restart the server, so its settings are opened too (once per new state); the
+	// notification remains if Android blocks that.
+	private fun husAlert(s: Hus) {
+		val changed: Boolean
 		synchronized(open) {
-			if (stopped || down == _husDown.value) return
-			_husDown.value = down
-			if (!down) return nm.cancel(HUS_NOTIFICATION)
+			if (stopped) return
+			// Again while still hung, once the user has dismissed the alert: restarting the server did not help yet
+			if (s == _hus.value && (s != Hus.HUNG || nm.activeNotifications.any { it.id == HUS_NOTIFICATION })) return
+			changed = s != _hus.value
+			_hus.value = s
+			if (s == Hus.OK) return nm.cancel(HUS_NOTIFICATION)
 		}
 		nm.createNotificationChannel(
 			NotificationChannel("hus", getString(R.string.hus_channel), NotificationManager.IMPORTANCE_HIGH)
 		)
-		val action = getString(R.string.hus_down_action)
+		val action = getString(if (s == Hus.HUNG) R.string.hus_hung_action else R.string.hus_down_action)
 		val n =
 			Notification
 				.Builder(this, "hus")
 				.setSmallIcon(R.drawable.ic_notification)
-				.setContentTitle(getString(R.string.hus_down))
+				.setContentTitle(getString(if (s == Hus.HUNG) R.string.hus_hung else R.string.hus_down))
 				.setContentText(action)
 				.setStyle(Notification.BigTextStyle().bigText(action))
 				.setAutoCancel(true)
@@ -288,7 +315,20 @@ class ProxyService : Service() {
 					PendingIntent.getActivity(this, 1, aaSettings(), PendingIntent.FLAG_IMMUTABLE)
 				).build()
 		synchronized(open) { if (!stopped) nm.notify(HUS_NOTIFICATION, n) }
+		// Allowed from the background for an app with an associated companion device
+		if (changed) {
+			runCatching { startActivity(aaSettings().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+				.onFailure { Log.w(TAG, "Android Auto settings not opened", it) }
+		}
 	}
+
+	// The server listens: clears DOWN only, a hung server listens too
+	private fun husUp() {
+		if (_hus.value == Hus.DOWN) husAlert(Hus.OK)
+	}
+
+	// Posted when a session starts running: still running by now, so the server answered
+	private val husOk = Runnable { if (active && _hus.value == Hus.HUNG) husAlert(Hus.OK) }
 
 	private fun <T : Closeable> track(c: T): T {
 		synchronized(open) { if (!stopped) return c.also(open::add) }
@@ -379,6 +419,7 @@ class ProxyService : Service() {
 						active = true
 						status("Running")
 						handler.removeCallbacks(stopSoon)
+						handler.postDelayed(husOk, HUS_OK_MS)
 						Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
 						val phoneFd = ParcelFileDescriptor.fromSocket(phone).detachFd()
 						val carFd =
@@ -402,6 +443,7 @@ class ProxyService : Service() {
 						nav?.closeThen(reset) ?: reset.run()
 						// A grace elapsing between here and run()'s exit would replace the error status with "Stopped"
 						handler.removeCallbacks(stopSoon)
+						handler.removeCallbacks(husOk)
 						active = false
 						NavSound.watch(this, false)
 						closeAll(boot, wifi)
@@ -410,10 +452,12 @@ class ProxyService : Service() {
 				// A used-up server accepts but never answers
 				val stale =
 					err != null && (
-						err.startsWith("phone: no data") || err == "phone disconnected during handshake" ||
+						err.startsWith("phone: no data") || err.startsWith("phone: no answer") ||
+							err == "phone disconnected during handshake" ||
 							err.endsWith("phone sent no version response")
 						)
 				status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
+				if (stale) husAlert(Hus.HUNG)
 				// The car ends sessions (reset, ByeBye) but may keep its Bluetooth link, so no presence event would restart it.
 				// On power-off the link drops within 1 s; some dongles (AAWireless) also drop Bluetooth after bootstrap, so
 				// linkUp is already 0 when the session ends. Gearhead needs ~0.75 s to tear down: connecting to port 5277
@@ -472,10 +516,9 @@ class ProxyService : Service() {
 		// Before the car bootstrap, so the server can be started while it runs. Bind, not connect: an accepted
 		// connection uses up the server's session; the bind fails only while the server listens on *:5277.
 		if (!resume) {
-			husAlert(
-				runCatching { Socket().use { it.bind(InetSocketAddress(InetAddress.getLoopbackAddress(), 5277)) } }
-					.isSuccess
-			)
+			val free =
+				runCatching { Socket().use { it.bind(InetSocketAddress(InetAddress.getLoopbackAddress(), 5277)) } }.isSuccess
+			if (free) husAlert(Hus.DOWN) else husUp()
 		}
 		val bootstrap =
 			boot ?: track(CarBootstrap(device) { linkUp != 0L && SystemClock.elapsedRealtime() - linkUp >= SETTLE_MS })
@@ -531,12 +574,13 @@ class ProxyService : Service() {
 	/** Connects to Android Auto's head unit server, waiting for it; exactly once per session. */
 	private fun headUnitServer(): Socket {
 		status("Waiting for Android Auto head unit server")
+		var refused = 0
 		while (true) {
 			try {
 				return track(Socket(InetAddress.getLoopbackAddress(), 5277).apply { tcpNoDelay = true })
-					.also { husAlert(false) }
+					.also { husUp() }
 			} catch (_: ConnectException) {
-				husAlert(true)
+				if (++refused >= HUS_RETRIES) husAlert(Hus.DOWN)
 				if (stop.await(1, TimeUnit.SECONDS)) throw IOException("Stopped")
 			}
 		}

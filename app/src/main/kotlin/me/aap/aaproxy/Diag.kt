@@ -210,6 +210,34 @@ object Diag {
 
 	private fun report(ctx: Context) = File(ctx.cacheDir, "reports/aaproxy-report.zip")
 
+	/** The navigation hints' settings (as in [Prefs]) and what they come to now: a missing hint is mostly a setting. */
+	private fun StringBuilder.navHints(ctx: Context, p: Prefs) {
+		fun Boolean.on() = if (this) "on" else "off"
+		appendLine("nav hints: ${p.navHud.on()}, now: ${NavHud.outcome ?: "no route"}")
+		if (!p.navHud) return
+		val probe =
+			if (WindowProbe.connected) {
+				"running"
+			} else if (WindowProbe.isEnabled(ctx)) {
+				"enabled, not running"
+			} else {
+				"off"
+			}
+		appendLine("  shown (notification button): ${p.navHudShow.on()}")
+		appendLine("  only in apps that draw hints themselves: ${p.navHudNoOverlay.on()}, test app: ${p.navAppTest.on()}")
+		appendLine(
+			"  only over chosen car apps: ${p.navHudOnlyApps.on()} (${p.navHudApps.sorted().joinToString()}), " +
+				"window probe: $probe"
+		)
+		appendLine("  card within: ${p.navHudDistance} m or ${p.navHudSeconds} s")
+		appendLine("  sound: ${p.navHudSound.on()} (${p.navHudSoundName})")
+		appendLine(
+			"  chip: ${p.navHudMini.on()}, chip arrival: ${p.navHudMiniEta.on()}, keep re-encoding: ${p.navHudKeep.on()}, " +
+				"street: ${p.navHudStreet.on()}, arrival: ${p.navHudEta.on()}, bar: ${p.navHudBar.on()}, " +
+				"Maps colors: ${p.navHudGreen.on()}, position: ${p.navHudX}/${p.navHudY}%"
+		)
+	}
+
 	@SuppressLint("MissingPermission")
 	private fun info(ctx: Context) = buildString {
 		val prefs = Prefs(ctx)
@@ -223,6 +251,7 @@ object Diag {
 		)
 		appendLine("status: ${ProxyService.status.value}")
 		appendLine("dpi: ${prefs.dpi}, flags: ${prefs.flags}")
+		navHints(ctx, prefs)
 		appendLine("bluetooth: ${bt?.run { if (isEnabled) "on" else "off" } ?: "unavailable"}")
 		appendLine("wifi: ${if (ctx.getSystemService(WifiManager::class.java).isWifiEnabled) "on" else "off"}")
 		prefs.carAddress?.let { mac ->
