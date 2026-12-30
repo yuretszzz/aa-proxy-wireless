@@ -116,12 +116,11 @@ class CarWifi(private val ctx: Context) : Closeable {
 	fun joined(info: CarWifiInfo): Network? = network?.takeIf { this.info == info }
 
 	fun connectTcp(network: Network, ip: String, port: Int, timeoutMs: Long = 30_000): Socket {
-		val deadline = SystemClock.elapsedRealtime() + timeoutMs
 		// A VPN forbids this app binding a socket to the car network. If the app is excluded from the VPN,
 		// an unbound socket still reaches 10.42.1.1 by the car Wi-Fi's own route; fall back to that.
 		var unbound = false
-		while (true) {
-			val s =
+		try {
+			return connectTcpLoop(ip, port, timeoutMs, closed, SystemClock::elapsedRealtime, {
 				if (unbound) {
 					Socket()
 				} else {
@@ -134,27 +133,10 @@ class CarWifi(private val ctx: Context) : Closeable {
 						Socket()
 					}
 				}
-			try {
-				s.tcpNoDelay = true
-				// Experiment: no DSCP mark. Native gearhead connects to AAWireless gen1 with TOS 0;
-				// with AF41 (0x88) every SYN to 10.42.1.1:5000 timed out (ETIMEDOUT).
-				if (USE_DSCP) s.trafficClass = TOS_AF41
-				Diag.log { "HU TCP connect $ip:$port tos=${s.trafficClass}" }
-				s.connect(InetSocketAddress(ip, port), minOf(5000, timeoutMs).toInt())
-				return s
-			} catch (e: IOException) {
-				s.close()
-				if (SystemClock.elapsedRealtime() + 500 >= deadline || closed.await(500, TimeUnit.MILLISECONDS)) {
-					if (unbound) {
-						throw IOException(
-							"VPN blocks car Wi-Fi: exclude this app in the VPN, or allow local networks",
-							e
-						)
-					}
-					throw e
-				}
-				Diag.log { "HU TCP connect failed, retrying: $e" }
-			}
+			})
+		} catch (e: IOException) {
+			if (!unbound) throw e
+			throw IOException("VPN blocks car Wi-Fi: exclude this app in the VPN, or allow local networks", e)
 		}
 	}
 
@@ -171,9 +153,38 @@ class CarWifi(private val ctx: Context) : Closeable {
 		ready.countDown()
 	}
 
-	private companion object {
-		const val TOS_AF41 = 0x88
-		const val USE_DSCP = false
-		val WPA_MODES = intArrayOf(0, 4, 8, 12)
+	internal companion object {
+		private const val TOS_AF41 = 0x88
+		private const val USE_DSCP = false
+		private val WPA_MODES = intArrayOf(0, 4, 8, 12)
+
+		/** Connects to [ip]:[port], retrying until [timeoutMs] elapses or [closed] is released. */
+		internal fun connectTcpLoop(
+			ip: String,
+			port: Int,
+			timeoutMs: Long,
+			closed: CountDownLatch,
+			nowMs: () -> Long,
+			createSocket: () -> Socket,
+			retryDelayMs: Long = 500L
+		): Socket {
+			val deadline = nowMs() + timeoutMs
+			while (true) {
+				val s = createSocket()
+				try {
+					s.tcpNoDelay = true
+					// Experiment: no DSCP mark. Native gearhead connects to AAWireless gen1 with TOS 0;
+					// with AF41 (0x88) every SYN to 10.42.1.1:5000 timed out (ETIMEDOUT).
+					if (USE_DSCP) s.trafficClass = TOS_AF41
+					Diag.log { "HU TCP connect $ip:$port tos=${s.trafficClass}" }
+					s.connect(InetSocketAddress(ip, port), minOf(5000, timeoutMs).toInt())
+					return s
+				} catch (e: IOException) {
+					s.close()
+					if (nowMs() + retryDelayMs >= deadline || closed.await(retryDelayMs, TimeUnit.MILLISECONDS)) throw e
+					Diag.log { "HU TCP connect failed, retrying: $e" }
+				}
+			}
+		}
 	}
 }

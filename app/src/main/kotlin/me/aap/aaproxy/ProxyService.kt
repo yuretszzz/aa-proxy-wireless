@@ -85,6 +85,27 @@ class ProxyService : Service() {
 		val status: StateFlow<String> = _status
 		val running: StateFlow<Boolean> = _running
 
+		// A used-up server accepts but never answers
+		internal fun isStalePhoneError(err: String?): Boolean = err != null && (
+			err.startsWith("phone: no data") || err.startsWith("phone: no answer") ||
+				err == "phone disconnected during handshake" ||
+				err.endsWith("phone sent no version response")
+			)
+
+		internal fun parseTestTarget(target: String): Pair<String, Int> {
+			val host = target.substringBeforeLast(':', "").ifEmpty { "127.0.0.1" }
+			val port = target.substringAfterLast(':').toIntOrNull() ?: throw IOException("test head unit must be host:port")
+			return host to port
+		}
+
+		internal fun shouldRetryEarlyDrop(
+			restartRequested: Boolean,
+			hasEndpoint: Boolean,
+			ranMs: Long,
+			err: String?
+		): Boolean = !restartRequested && hasEndpoint &&
+			ranMs < EARLY_DROP_MS && (err == null || err.startsWith("phone:"))
+
 		fun aaSettings() = Intent("com.google.android.projection.gearhead.SETTINGS")
 			.setPackage("com.google.android.projection.gearhead")
 
@@ -106,7 +127,9 @@ class ProxyService : Service() {
 
 		// Stop during a live session: how long it has to end for the phone (Navigation, map window, goodbye) before it is cut
 		private const val QUIT_MS = 3_000L
-		private val main = Handler(Looper.getMainLooper())
+
+		// Lazy: the unit tests load this class without Android
+		private val main by lazy { Handler(Looper.getMainLooper()) }
 		private val quitToken = Any()
 
 		// A Stop is ending the live session; the session loop must not start another
@@ -178,8 +201,8 @@ class ProxyService : Service() {
 			RECEIVER_EXPORTED
 		)
 		registerReceiver(
-			NavShare.receiver,
-			IntentFilter(NavShare.ACTION_NAV_SHOWN),
+			NavShown.receiver,
+			IntentFilter(NavShown.ACTION),
 			Overlay.PERMISSION,
 			null,
 			RECEIVER_EXPORTED
@@ -187,8 +210,8 @@ class ProxyService : Service() {
 		// Exported, as an app's would be (protected by the permission): Android 14+ does not deliver implicit broadcasts
 		// to unexported receivers, not even the app's own
 		registerReceiver(
-			NavShare.testReceiver,
-			IntentFilter(NavShare.ACTION_NAV),
+			NavShown.testReceiver,
+			IntentFilter(NavShare.ACTION),
 			Overlay.PERMISSION,
 			null,
 			RECEIVER_EXPORTED
@@ -237,8 +260,8 @@ class ProxyService : Service() {
 		quitting = false
 		handler.removeCallbacks(stopSoon)
 		unregisterReceiver(Overlay.receiver)
-		unregisterReceiver(NavShare.receiver)
-		unregisterReceiver(NavShare.testReceiver)
+		unregisterReceiver(NavShown.receiver)
+		unregisterReceiver(NavShown.testReceiver)
 		Overlay.hide()
 		Overlay.hideHud()
 		Overlay.broadcast(this, Intent(Overlay.ACTION_STOPPED))
@@ -408,13 +431,23 @@ class ProxyService : Service() {
 				val started = SystemClock.elapsedRealtime()
 				// Once for the whole session: the receiver, the flags and the core's logging agree
 				val diag = Diag.on
-				// The hints are drawn from it (NavHud); its log lines only with detailed logging
+				// For the hints over the video (NavHud) and for other apps (NavShare); its log lines only with detailed logging
+				val hints = prefs.navHud
+				val share = prefs.navShare
 				val nav =
-					if (prefs.navHud) NavReceiver({ if (diag) Log.i(TAG, it) }, listener = NavHud::feed) else null
+					if (hints || share) {
+						NavReceiver(
+							{ if (diag) Log.i(TAG, it) },
+							onChange = if (share) NavShare::changed else ({}),
+							listener = if (hints) NavHud::feed else null
+						)
+					} else {
+						null
+					}
 				val err =
 					try {
 						// Read once here, not on the main thread at the first hint
-						if (nav != null) GoogleFonts.get(this, "")
+						if (hints) GoogleFonts.get(this, "")
 						NavSound.watch(this, diag)
 						active = true
 						status("Running")
@@ -449,13 +482,7 @@ class ProxyService : Service() {
 						closeAll(boot, wifi)
 					}
 				val ranMs = SystemClock.elapsedRealtime() - started
-				// A used-up server accepts but never answers
-				val stale =
-					err != null && (
-						err.startsWith("phone: no data") || err.startsWith("phone: no answer") ||
-							err == "phone disconnected during handshake" ||
-							err.endsWith("phone sent no version response")
-						)
+				val stale = isStalePhoneError(err)
 				status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
 				if (stale) husAlert(Hus.HUNG)
 				// The car ends sessions (reset, ByeBye) but may keep its Bluetooth link, so no presence event would restart it.
@@ -470,9 +497,8 @@ class ProxyService : Service() {
 				}
 				// After an early phone drop, retry TCP on the existing car Wi-Fi once before tearing down for RFCOMM
 				val ep = endpoint
-				if (boot?.restartRequested != true && ep != null &&
-					ranMs < EARLY_DROP_MS && (err == null || err.startsWith("phone:"))
-				) {
+				// The null check here is for the smart cast
+				if (ep != null && shouldRetryEarlyDrop(boot?.restartRequested == true, true, ranMs, err)) {
 					endpoint = null
 					val w = wifi
 					val net = w?.joined(ep.wifi)
@@ -563,8 +589,7 @@ class ProxyService : Service() {
 
 	/** A test head unit at host:port instead of the car: no Bluetooth, no car Wi-Fi. */
 	private fun connectTest(target: String): Pair<Socket, Socket> {
-		val host = target.substringBeforeLast(':', "").ifEmpty { "127.0.0.1" }
-		val port = target.substringAfterLast(':').toIntOrNull() ?: throw IOException("test head unit must be host:port")
+		val (host, port) = parseTestTarget(target)
 		status("Test: connecting to $host:$port")
 		val car = track(Socket().apply { tcpNoDelay = true })
 		car.connect(InetSocketAddress(host, port), 5_000)

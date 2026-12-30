@@ -323,6 +323,8 @@ internal class NavTracker {
 class NavReceiver(
 	private val log: (String) -> Unit,
 	private val worker: Executor = WORKER,
+	/** [guidance] changed; called on the session thread or the worker, must not block. */
+	private val onChange: () -> Unit = {},
 	/** Worker: each published state (null: none), and the current one again every [HEARTBEAT_MS] while messages come,
 	 *  so that a display can tell a quiet route from a silent phone. */
 	private val listener: ((Guidance?) -> Unit)? = null
@@ -351,6 +353,12 @@ class NavReceiver(
 	var guidance: Guidance? = null
 		private set
 
+	@Volatile
+	private var heard = System.nanoTime()
+
+	/** Time since the phone's last message, changed state or not. */
+	val silentMs get() = (System.nanoTime() - heard) / 1_000_000
+
 	/** Session thread: one message (its body without the id), or with a null body an immediate reset. */
 	fun offer(id: Int, body: ByteArray?) {
 		val start =
@@ -359,6 +367,7 @@ class NavReceiver(
 				if (body == null) {
 					clear()
 				} else {
+					heard = System.nanoTime()
 					if (queue.size >= MAX_PENDING || bytes + body.size > MAX_PENDING_BYTES) {
 						// Behind: drop the backlog and what was shown, and go on from this message
 						dropped += queue.size
@@ -403,6 +412,7 @@ class NavReceiver(
 		if (guidance != null) {
 			guidance = null
 			cleared = true
+			onChange()
 		}
 	}
 
@@ -466,6 +476,7 @@ class NavReceiver(
 		val published = synchronized(lock) { (!closed && gen == m.gen).also { if (it) guidance = g } }
 		// Outside the lock: the session thread never waits for the log
 		if (published) {
+			onChange()
 			log("nav: ${g?.summary() ?: "none"}")
 			tell(g)
 		}

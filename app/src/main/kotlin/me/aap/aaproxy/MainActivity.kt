@@ -246,6 +246,7 @@ class MainActivity : ComponentActivity() {
 					)
 					Toggle(stringResource(R.string.video), stringResource(R.string.video_desc), prefs::videoInMotion)
 					Toggle(stringResource(R.string.dev), stringResource(R.string.dev_desc), prefs::developerMode)
+					Toggle(stringResource(R.string.nav_share), stringResource(R.string.nav_share_desc), prefs::navShare)
 					Hint(stringResource(R.string.changes_hint))
 				}
 

@@ -213,6 +213,7 @@ object Diag {
 	/** The navigation hints' settings (as in [Prefs]) and what they come to now: a missing hint is mostly a setting. */
 	private fun StringBuilder.navHints(ctx: Context, p: Prefs) {
 		fun Boolean.on() = if (this) "on" else "off"
+		appendLine("nav hints shared with apps: ${p.navShare.on()}")
 		appendLine("nav hints: ${p.navHud.on()}, now: ${NavHud.outcome ?: "no route"}")
 		if (!p.navHud) return
 		val probe =
