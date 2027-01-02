@@ -2,6 +2,7 @@
 //! SPDX-License-Identifier: GPL-2.0-only
 //! Logic ported from aa-proxy-rs (src/mitm.rs) by Mariusz Białończyk and contributors.
 
+use crate::nav::Channel;
 use crate::protos::ControlMessageType::MESSAGE_SERVICE_DISCOVERY_RESPONSE;
 use crate::protos::SensorMessageId::SENSOR_MESSAGE_BATCH;
 use crate::protos::SensorType::*;
@@ -18,7 +19,8 @@ pub const FLAG_LEAVE_TO_MAP: i32 = 8;
 /// While the car shows its own screen (reverse camera), keep it from the phone: Android Auto then keeps its displays on and
 /// a full-screen app (Fermata) plays on, as behind another Android Auto app ([`crate::overlay`]).
 pub const FLAG_KEEP_SCREEN: i32 = 16;
-/// Declare a navigation status (instrument cluster) channel to the phone on the car's behalf, for turn-by-turn data (`nav`).
+/// Give the app turn-by-turn data (`nav`) from the car's navigation status (instrument cluster) channel, or from one declared
+/// to the phone if the car has none.
 pub const FLAG_NAV_HUD: i32 = 32;
 /// Tell the phone the head unit speaks protocol 1.7, so Google Maps sends the rich nav data (ETA, lanes, next turn).
 pub const FLAG_PROTO_17: i32 = 64;
@@ -38,7 +40,7 @@ pub struct Opts {
     pub developer_mode: bool,
     /// Rewrite the car's VersionRequest to 1.7 towards the phone (experimental).
     pub proto_17: bool,
-    /// Declare a navigation status channel to the phone for the HUD (`nav`).
+    /// Take turn-by-turn data from a navigation status channel ([`FLAG_NAV_HUD`]).
     pub nav_hud: bool,
     /// Identity preset (index into [`PRESETS`], 0 = as is); applied after developer mode.
     pub identity: u8,
@@ -68,8 +70,8 @@ impl Opts {
 pub struct Patcher {
     opts: Opts,
     sensor: Option<u8>,
-    /// The navigation status channel declared to the phone ([`FLAG_NAV_HUD`]).
-    hud: Option<u8>,
+    /// The navigation status channel to take data from ([`FLAG_NAV_HUD`]).
+    hud: Option<Channel>,
     /// The car's last night mode report (`SENSOR_NIGHT_MODE`), for the HUD's colors.
     night: Option<bool>,
     /// The car's last speed (speed_e3 = m/s * 1000); kept for the log and possible future use.
@@ -115,8 +117,8 @@ impl Patcher {
         self.opts.proto_17
     }
 
-    /// The navigation status channel declared to the phone, once the car's ServiceDiscoveryResponse has passed.
-    pub fn hud(&self) -> Option<u8> {
+    /// The navigation status channel to take data from, once the car's ServiceDiscoveryResponse has passed.
+    pub fn hud(&self) -> Option<Channel> {
         self.hud
     }
 
@@ -180,6 +182,7 @@ impl Patcher {
                     }
                     if opts.nav_hud {
                         *hud = crate::nav::declare(sdr);
+                        changed |= matches!(hud, Some(Channel::Proxy(_)));
                         // The HUD follows the car's night mode: sensor batches must be seen
                         if sensor.is_none() {
                             *sensor = sdr
@@ -189,7 +192,7 @@ impl Patcher {
                                 .and_then(|s| u8::try_from(s.id()).ok());
                         }
                     }
-                    changed | hud.is_some()
+                    changed
                 })
             }
             ch if ch != 0 && id == SENSOR_MESSAGE_BATCH as u16 => {

@@ -50,8 +50,8 @@ android {
 			libs.versions.android.targetSdk
 				.get()
 				.toInt()
-		versionCode = 57
-		versionName = "1.0.56"
+		versionCode = 58
+		versionName = "1.0.57"
 		testInstrumentationRunner = "me.aap.aaproxy.DhuDriver"
 		ndk { abiFilters += targetAbi }
 	}
